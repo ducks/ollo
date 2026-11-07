@@ -1,0 +1,8 @@
+.arf/
+/target/
+*.db
+*.db-shm
+*.db-wal
+*.lock
+*.ollo-lock
+!Cargo.lock

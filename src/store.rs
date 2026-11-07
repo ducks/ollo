@@ -1,0 +1,807 @@
+use crate::provider::{ModelReply, ProviderConfig};
+use anyhow::{bail, ensure, Context, Result};
+use fs2::FileExt;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Agent {
+    pub id: String,
+    pub objective: String,
+    pub workspace: String,
+    pub state: String,
+    pub policy_revision: i64,
+}
+
+pub struct Store {
+    pub(crate) conn: Connection,
+    _lock: File,
+    pub(crate) db_path: PathBuf,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // Explicitly release the lock even if a child briefly inherited the
+        // open file description between fork and exec.
+        let _ = FileExt::unlock(&self._lock);
+    }
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Resolve aliases before locking so a symlink to the same database
+        // cannot acquire a second, differently named supervisor lock.
+        let mut create = OpenOptions::new();
+        create.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            create.mode(0o600);
+        }
+        drop(create.open(path)?);
+        let db_path = path
+            .canonicalize()
+            .context("cannot resolve database path")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                std::fs::metadata(&db_path)?.nlink() == 1,
+                "database must not have hard links"
+            );
+        }
+        let mut lock_name = db_path.as_os_str().to_os_string();
+        lock_name.push(".ollo-lock");
+        let lock_path = PathBuf::from(lock_name);
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        lock.try_lock_exclusive()
+            .context("another Ollo process owns this database")?;
+        let conn = Connection::open(&db_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        ensure!(version <= 6, "unsupported database version {version}");
+        if version == 0 {
+            conn.execute_batch("BEGIN IMMEDIATE;
+                CREATE TABLE agents(id TEXT PRIMARY KEY, objective TEXT NOT NULL, workspace TEXT NOT NULL UNIQUE, state TEXT NOT NULL, policy_revision INTEGER NOT NULL DEFAULT 1);
+                CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL REFERENCES agents(id), kind TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+                CREATE TABLE actions(id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), tool TEXT NOT NULL, args TEXT NOT NULL, action_hash TEXT NOT NULL, policy_revision INTEGER NOT NULL, status TEXT NOT NULL, outcome TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+                CREATE TABLE approvals(action_id TEXT PRIMARY KEY REFERENCES actions(id), action_hash TEXT NOT NULL, policy_revision INTEGER NOT NULL, decision TEXT NOT NULL, expires_at INTEGER NOT NULL);
+                PRAGMA user_version=1; COMMIT;")?;
+        }
+        if version < 2 {
+            conn.execute_batch("BEGIN IMMEDIATE;
+                CREATE TABLE capabilities(agent_id TEXT NOT NULL REFERENCES agents(id), tool TEXT NOT NULL, PRIMARY KEY(agent_id,tool));
+                PRAGMA user_version=2; COMMIT;")?;
+        }
+        if version < 3 {
+            conn.execute_batch("BEGIN IMMEDIATE;
+                CREATE TABLE provider_configs(agent_id TEXT PRIMARY KEY REFERENCES agents(id), config TEXT NOT NULL, max_calls INTEGER NOT NULL CHECK(max_calls>0));
+                CREATE TABLE model_calls(id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), config TEXT NOT NULL, request TEXT NOT NULL, status TEXT NOT NULL, response TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+                PRAGMA user_version=3; COMMIT;")?;
+        }
+        if version < 4 {
+            conn.execute_batch("BEGIN IMMEDIATE;
+                CREATE TABLE wakeups(agent_id TEXT PRIMARY KEY REFERENCES agents(id), kind TEXT NOT NULL, due_at INTEGER, event_key TEXT);
+                UPDATE agents SET state='action_ready' WHERE state='ready' AND EXISTS(SELECT 1 FROM actions WHERE actions.agent_id=agents.id AND status='approved');
+                PRAGMA user_version=4; COMMIT;")?;
+        }
+        if version < 5 {
+            conn.execute_batch("BEGIN IMMEDIATE;
+                CREATE TABLE capability_requests(agent_id TEXT NOT NULL REFERENCES agents(id), request_key TEXT NOT NULL, request_json TEXT NOT NULL, action_id TEXT NOT NULL UNIQUE REFERENCES actions(id), PRIMARY KEY(agent_id,request_key));
+                PRAGMA user_version=5; COMMIT;")?;
+        }
+        if version < 6 {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                ALTER TABLE agents ADD COLUMN workspace_device TEXT;
+                ALTER TABLE agents ADD COLUMN workspace_inode TEXT;
+                PRAGMA user_version=6; COMMIT;",
+            )?;
+        }
+        let mut store = Self {
+            conn,
+            _lock: lock,
+            db_path,
+        };
+        store.recover()?;
+        Ok(store)
+    }
+
+    pub fn create_agent(&mut self, objective: &str, workspace: &Path) -> Result<String> {
+        ensure!(
+            !objective.trim().is_empty() && objective.len() <= 40000,
+            "objective must contain 1-40000 bytes"
+        );
+        let workspace = workspace
+            .canonicalize()
+            .context("workspace must already exist")?;
+        ensure!(workspace.is_dir(), "workspace must be a directory");
+        ensure!(
+            !self.db_path.starts_with(&workspace),
+            "workspace cannot contain the Ollo database"
+        );
+        #[cfg(unix)]
+        let (device, inode) = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(&workspace)?;
+            (
+                Some(metadata.dev().to_string()),
+                Some(metadata.ino().to_string()),
+            )
+        };
+        #[cfg(not(unix))]
+        let (device, inode): (Option<String>, Option<String>) = (None, None);
+        let workspace = workspace.to_str().context("workspace path must be UTF-8")?;
+        let id = Uuid::new_v4().to_string();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare("SELECT workspace FROM agents")?;
+            let paths = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for existing in paths {
+                let existing = existing?;
+                let other = Path::new(&existing);
+                let candidate = Path::new(workspace);
+                ensure!(
+                    !candidate.starts_with(other) && !other.starts_with(candidate),
+                    "agent workspaces must not overlap"
+                );
+            }
+        }
+        tx.execute(
+            "INSERT INTO agents(id,objective,workspace,state,workspace_device,workspace_inode) VALUES(?1,?2,?3,'created',?4,?5)",
+            params![id, objective, workspace, device, inode],
+        )?;
+        event(
+            &tx,
+            &id,
+            "agent_created",
+            json!({"objective":objective, "workspace":workspace}),
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn inspect(&self, id: &str) -> Result<Agent> {
+        self.conn
+            .query_row(
+                "SELECT id,objective,workspace,state,policy_revision FROM agents WHERE id=?1",
+                [id],
+                |r| {
+                    Ok(Agent {
+                        id: r.get(0)?,
+                        objective: r.get(1)?,
+                        workspace: r.get(2)?,
+                        state: r.get(3)?,
+                        policy_revision: r.get(4)?,
+                    })
+                },
+            )
+            .context("agent not found")
+    }
+
+    pub fn wait_until(&mut self, agent: &str, due_at: i64) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state: String = tx
+            .query_row("SELECT state FROM agents WHERE id=?1", [agent], |r| {
+                r.get(0)
+            })
+            .context("agent not found")?;
+        ensure!(
+            matches!(state.as_str(), "created" | "ready"),
+            "agent cannot wait in state {state}"
+        );
+        let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+        ensure!(due_at > now, "wake time must be in the future");
+        tx.execute(
+            "INSERT INTO wakeups(agent_id,kind,due_at) VALUES(?1,'timer',?2)",
+            params![agent, due_at],
+        )?;
+        tx.execute(
+            "UPDATE agents SET state='waiting_timer' WHERE id=?1",
+            [agent],
+        )?;
+        event(&tx, agent, "timer_scheduled", json!({"due_at":due_at}))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn wait_event(&mut self, agent: &str, key: &str) -> Result<()> {
+        ensure!(
+            !key.is_empty()
+                && key.len() <= 128
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+            "invalid event key"
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state: String = tx
+            .query_row("SELECT state FROM agents WHERE id=?1", [agent], |r| {
+                r.get(0)
+            })
+            .context("agent not found")?;
+        ensure!(
+            matches!(state.as_str(), "created" | "ready"),
+            "agent cannot wait in state {state}"
+        );
+        tx.execute(
+            "INSERT INTO wakeups(agent_id,kind,event_key) VALUES(?1,'event',?2)",
+            params![agent, key],
+        )?;
+        tx.execute(
+            "UPDATE agents SET state='waiting_event' WHERE id=?1",
+            [agent],
+        )?;
+        event(&tx, agent, "event_wait_started", json!({"key":key}))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn signal(&mut self, agent: &str, key: &str, payload: Value) -> Result<()> {
+        ensure!(
+            serde_json::to_vec(&payload)?.len() <= 65536,
+            "event payload too large"
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "DELETE FROM wakeups WHERE agent_id=?1 AND kind='event' AND event_key=?2",
+            params![agent, key],
+        )?;
+        ensure!(n == 1, "agent is not waiting for this event");
+        tx.execute(
+            "UPDATE agents SET state='ready' WHERE id=?1 AND state='waiting_event'",
+            [agent],
+        )?;
+        event(
+            &tx,
+            agent,
+            "event_received",
+            json!({"key":key,"payload":payload}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn wake_due(&mut self) -> Result<usize> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let agents: Vec<String> = {
+            let mut s=tx.prepare("SELECT agent_id FROM wakeups WHERE kind='timer' AND due_at<=unixepoch() ORDER BY agent_id")?;
+            let rows = s.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for agent in &agents {
+            tx.execute("DELETE FROM wakeups WHERE agent_id=?1", [agent])?;
+            tx.execute(
+                "UPDATE agents SET state='ready' WHERE id=?1 AND state='waiting_timer'",
+                [agent],
+            )?;
+            event(&tx, agent, "timer_fired", json!({}))?;
+        }
+        tx.commit()?;
+        Ok(agents.len())
+    }
+
+    pub fn configure_provider(
+        &mut self,
+        agent: &str,
+        config: &ProviderConfig,
+        max_calls: u32,
+    ) -> Result<()> {
+        config.validate()?;
+        ensure!(
+            (1..=10000).contains(&max_calls),
+            "max_calls must be between 1 and 10000"
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state: String = tx
+            .query_row("SELECT state FROM agents WHERE id=?1", [agent], |r| {
+                r.get(0)
+            })
+            .context("agent not found")?;
+        ensure!(
+            matches!(state.as_str(), "created" | "ready" | "paused"),
+            "provider cannot change while work is pending"
+        );
+        tx.execute("INSERT INTO provider_configs(agent_id,config,max_calls) VALUES(?1,?2,?3) ON CONFLICT(agent_id) DO UPDATE SET config=excluded.config,max_calls=excluded.max_calls",params![agent,serde_json::to_string(config)?,max_calls])?;
+        event(
+            &tx,
+            agent,
+            "provider_configured",
+            json!({"model":config.model,"max_calls":max_calls}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Commit the request before dispatch. Interrupted calls consume the call budget.
+    pub fn begin_model_call(
+        &mut self,
+        agent: &str,
+        messages: &[Value],
+    ) -> Result<(String, ProviderConfig)> {
+        let request = serde_json::to_string(messages)?;
+        ensure!(
+            !messages.is_empty() && request.len() <= 512 * 1024,
+            "invalid model request size"
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (state, config, max_calls):(String,String,i64)=tx.query_row("SELECT a.state,p.config,p.max_calls FROM agents a JOIN provider_configs p ON p.agent_id=a.id WHERE a.id=?1",[agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).context("agent has no provider configuration")?;
+        ensure!(
+            matches!(state.as_str(), "created" | "ready"),
+            "agent cannot request a model in state {state}"
+        );
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM model_calls WHERE agent_id=?1",
+            [agent],
+            |r| r.get(0),
+        )?;
+        ensure!(count < max_calls, "model call budget exhausted");
+        let provider: ProviderConfig = serde_json::from_str(&config)?;
+        provider.validate()?;
+        let id = Uuid::new_v4().to_string();
+        tx.execute("INSERT INTO model_calls(id,agent_id,config,request,status) VALUES(?1,?2,?3,?4,'started')",params![id,agent,config,request])?;
+        tx.execute("UPDATE agents SET state='running' WHERE id=?1", [agent])?;
+        event(
+            &tx,
+            agent,
+            "model_call_started",
+            json!({"call_id":id,"model":provider.model}),
+        )?;
+        tx.commit()?;
+        Ok((id, provider))
+    }
+
+    pub fn finish_model_call(&mut self, agent: &str, call: &str, reply: &ModelReply) -> Result<()> {
+        let response = serde_json::to_string(reply)?;
+        ensure!(
+            response.len() <= 2 * 1024 * 1024,
+            "model response too large"
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n=tx.execute("UPDATE model_calls SET status='completed',response=?3 WHERE id=?1 AND agent_id=?2 AND status='started'",params![call,agent,response])?;
+        ensure!(n == 1, "model call is not in progress");
+        tx.execute("UPDATE agents SET state='ready' WHERE id=?1", [agent])?;
+        event(
+            &tx,
+            agent,
+            "model_call_completed",
+            json!({"call_id":call,"model":reply.model,"usage":reply.usage}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn model_calls(&self, agent: &str) -> Result<Vec<Value>> {
+        self.inspect(agent)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id,status,request,response FROM model_calls WHERE agent_id=?1 ORDER BY rowid",
+        )?;
+        let rows=stmt.query_map([agent],|r|{let request:String=r.get(2)?;let response:Option<String>=r.get(3)?;Ok(json!({"id":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,"request":serde_json::from_str::<Value>(&request).unwrap_or(Value::Null),"response":response.and_then(|s|serde_json::from_str::<Value>(&s).ok())}))})?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn reconcile_model_call(&mut self, agent: &str, call: &str, evidence: &str) -> Result<()> {
+        ensure!(
+            !evidence.trim().is_empty() && evidence.len() <= 4096,
+            "reconciliation evidence required"
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n=tx.execute("UPDATE model_calls SET status='reconciled' WHERE id=?1 AND agent_id=?2 AND status='outcome_unknown'",params![call,agent])?;
+        ensure!(n == 1, "model call does not need reconciliation");
+        tx.execute("UPDATE agents SET state='ready' WHERE id=?1", [agent])?;
+        event(
+            &tx,
+            agent,
+            "model_call_reconciled",
+            json!({"call_id":call,"evidence":evidence}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list(&self) -> Result<Vec<Agent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,objective,workspace,state,policy_revision FROM agents ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Agent {
+                id: r.get(0)?,
+                objective: r.get(1)?,
+                workspace: r.get(2)?,
+                state: r.get(3)?,
+                policy_revision: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn events(&self, id: &str) -> Result<Vec<Value>> {
+        self.inspect(id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT seq,kind,data,created_at FROM events WHERE agent_id=?1 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map([id], |r| { let data:String=r.get(2)?; Ok(json!({"seq":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,"data":serde_json::from_str::<Value>(&data).unwrap_or(Value::Null),"created_at":r.get::<_,String>(3)?})) })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Proposals are approval-gated by default. No tool is currently authorized to run.
+    pub fn propose(&mut self, agent: &str, tool: &str, args: Value) -> Result<String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id, _) = propose_action(&tx, agent, tool, args)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn actions(&self, agent: &str) -> Result<Vec<Value>> {
+        self.inspect(agent)?;
+        let mut stmt=self.conn.prepare("SELECT id,tool,args,action_hash,policy_revision,status,outcome FROM actions WHERE agent_id=?1 ORDER BY rowid")?;
+        let rows=stmt.query_map([agent],|r| {let args:String=r.get(2)?; Ok(json!({"id":r.get::<_,String>(0)?,"tool":r.get::<_,String>(1)?,"args":serde_json::from_str::<Value>(&args).unwrap_or(Value::Null),"action_hash":r.get::<_,String>(3)?,"policy_revision":r.get::<_,i64>(4)?,"status":r.get::<_,String>(5)?,"outcome":r.get::<_,Option<String>>(6)?}))})?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Operator-owned capability grants invalidate all previous approvals.
+    pub fn grant(&mut self, agent: &str, tool: &str) -> Result<()> {
+        ensure!(!tool.is_empty() && tool.len() <= 128, "invalid tool name");
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state: String = tx
+            .query_row("SELECT state FROM agents WHERE id=?1", [agent], |r| {
+                r.get(0)
+            })
+            .context("agent not found")?;
+        ensure!(
+            !matches!(state.as_str(), "needs_reconciliation" | "running"),
+            "cannot change policy while an action is running or uncertain"
+        );
+        tx.execute(
+            "INSERT OR IGNORE INTO capabilities(agent_id,tool) VALUES(?1,?2)",
+            params![agent, tool],
+        )?;
+        tx.execute(
+            "UPDATE agents SET policy_revision=policy_revision+1 WHERE id=?1",
+            [agent],
+        )?;
+        event(&tx, agent, "capability_granted", json!({"tool":tool}))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Called only by the supervisor immediately before a verified sandbox dispatch.
+    pub fn claim_action(&mut self, agent: &str, action: &str) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (tool,hash,revision,status,current,workspace,args,state):(String,String,i64,String,i64,String,String,String) = tx.query_row(
+            "SELECT a.tool,a.action_hash,a.policy_revision,a.status,g.policy_revision,g.workspace,a.args,g.state FROM actions a JOIN agents g ON a.agent_id=g.id WHERE a.id=?1 AND g.id=?2",
+            params![action,agent], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).context("action not found")?;
+        let binding = serde_json::to_vec(
+            &json!({"agent":agent,"action":action,"tool":tool,"args":serde_json::from_str::<Value>(&args)?,"workspace":workspace,"policy_revision":revision}),
+        )?;
+        ensure!(
+            state == "action_ready"
+                && status == "approved"
+                && revision == current
+                && hash == format!("{:x}", Sha256::digest(binding)),
+            "action or policy changed"
+        );
+        let granted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM capabilities WHERE agent_id=?1 AND tool=?2)",
+            params![agent, tool],
+            |r| r.get(0),
+        )?;
+        ensure!(granted, "tool capability is not granted");
+        let valid:bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE action_id=?1 AND action_hash=?2 AND policy_revision=?3 AND decision='approved' AND expires_at>unixepoch())",params![action,hash,revision],|r|r.get(0))?;
+        ensure!(valid, "approval missing, expired, or already consumed");
+        tx.execute(
+            "UPDATE approvals SET decision='consumed' WHERE action_id=?1",
+            [action],
+        )?;
+        tx.execute("UPDATE actions SET status='started' WHERE id=?1", [action])?;
+        tx.execute("UPDATE agents SET state='running' WHERE id=?1", [agent])?;
+        event(
+            &tx,
+            agent,
+            "action_started",
+            json!({"action_id":action,"tool":tool}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Commit a confirmed execution result, atomically with the agent transition.
+    pub fn finish_action(
+        &mut self,
+        agent: &str,
+        action: &str,
+        success: bool,
+        outcome: &str,
+    ) -> Result<()> {
+        ensure!(outcome.len() <= 65536, "tool outcome too large");
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count = tx.execute("UPDATE actions SET status=?3,outcome=?4 WHERE id=?1 AND agent_id=?2 AND status='started'",params![action,agent,if success {"succeeded"} else {"failed_known"},outcome])?;
+        ensure!(count == 1, "action is not in progress");
+        tx.execute("UPDATE agents SET state='ready' WHERE id=?1", [agent])?;
+        event(
+            &tx,
+            agent,
+            "action_finished",
+            json!({"action_id":action,"success":success}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn mark_action_uncertain(&mut self, agent: &str, action: &str) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute("UPDATE actions SET status='outcome_unknown' WHERE id=?1 AND agent_id=?2 AND status='started'", params![action,agent])?;
+        ensure!(changed == 1, "action is not in progress");
+        tx.execute(
+            "UPDATE agents SET state='needs_reconciliation' WHERE id=?1",
+            [agent],
+        )?;
+        event(
+            &tx,
+            agent,
+            "action_outcome_unknown",
+            json!({"action_id":action}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Abandon an unstarted proposal so a changed policy can be applied afresh.
+    pub fn abandon(&mut self, agent: &str, action: &str) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE actions SET status='abandoned' WHERE id=?1 AND agent_id=?2 AND status IN ('approval_pending','approved')",
+            params![action, agent],
+        )?;
+        ensure!(changed == 1, "only an unstarted action can be abandoned");
+        tx.execute("UPDATE agents SET state='ready' WHERE id=?1", [agent])?;
+        event(&tx, agent, "action_abandoned", json!({"action_id":action}))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn decide(
+        &mut self,
+        agent: &str,
+        action: &str,
+        expected_hash: &str,
+        allow: bool,
+        expires_at: i64,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (hash,revision,status,current):(String,i64,String,i64)=tx.query_row("SELECT a.action_hash,a.policy_revision,a.status,g.policy_revision FROM actions a JOIN agents g ON g.id=a.agent_id WHERE a.id=?1 AND a.agent_id=?2",params![action,agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).context("action not found")?;
+        ensure!(
+            status == "approval_pending" && hash == expected_hash && revision == current,
+            "action changed or is not awaiting approval"
+        );
+        let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+        ensure!(
+            !allow || expires_at > now,
+            "approval expiry must be in the future"
+        );
+        let decision = if allow { "approved" } else { "denied" };
+        tx.execute("INSERT INTO approvals(action_id,action_hash,policy_revision,decision,expires_at) VALUES(?1,?2,?3,?4,?5)",params![action,hash,revision,decision,expires_at])?;
+        tx.execute(
+            "UPDATE actions SET status=?2 WHERE id=?1",
+            params![action, if allow { "approved" } else { "denied" }],
+        )?;
+        tx.execute(
+            "UPDATE agents SET state=?2 WHERE id=?1",
+            params![agent, if allow { "action_ready" } else { "ready" }],
+        )?;
+        event(
+            &tx,
+            agent,
+            "approval_decided",
+            json!({"action_id":action,"decision":decision}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Conservative restart recovery: never assume a dispatched action failed.
+    pub fn recover(&mut self) -> Result<usize> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pending: Vec<(String, String)> = {
+            let mut s = tx.prepare("SELECT id,agent_id FROM actions WHERE status='started'")?;
+            let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (action, agent) in &pending {
+            tx.execute(
+                "UPDATE actions SET status='outcome_unknown' WHERE id=?1",
+                [action],
+            )?;
+            tx.execute(
+                "UPDATE agents SET state='needs_reconciliation' WHERE id=?1",
+                [agent],
+            )?;
+            event(
+                &tx,
+                agent,
+                "action_outcome_unknown",
+                json!({"action_id":action}),
+            )?;
+        }
+        let calls: Vec<(String, String)> = {
+            let mut s = tx.prepare("SELECT id,agent_id FROM model_calls WHERE status='started'")?;
+            let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (call, agent) in &calls {
+            tx.execute(
+                "UPDATE model_calls SET status='outcome_unknown' WHERE id=?1",
+                [call],
+            )?;
+            tx.execute(
+                "UPDATE agents SET state='needs_reconciliation' WHERE id=?1",
+                [agent],
+            )?;
+            event(
+                &tx,
+                agent,
+                "model_call_outcome_unknown",
+                json!({"call_id":call}),
+            )?;
+        }
+        tx.commit()?;
+        Ok(pending.len() + calls.len())
+    }
+
+    pub fn reconcile(
+        &mut self,
+        agent: &str,
+        action: &str,
+        resolution: &str,
+        evidence: &str,
+    ) -> Result<()> {
+        ensure!(
+            matches!(resolution, "applied" | "not_applied"),
+            "resolution must be applied or not_applied"
+        );
+        ensure!(
+            !evidence.trim().is_empty() && evidence.len() <= 4096,
+            "reconciliation evidence required"
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM actions WHERE id=?1 AND agent_id=?2",
+                params![action, agent],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if status.as_deref() != Some("outcome_unknown") {
+            bail!("action does not need reconciliation");
+        }
+        tx.execute(
+            "UPDATE actions SET status=?2,outcome=?3 WHERE id=?1",
+            params![
+                action,
+                if resolution == "applied" {
+                    "succeeded"
+                } else {
+                    "not_applied"
+                },
+                evidence
+            ],
+        )?;
+        tx.execute("UPDATE agents SET state='ready' WHERE id=?1", [agent])?;
+        event(
+            &tx,
+            agent,
+            "action_reconciled",
+            json!({"action_id":action,"resolution":resolution,"evidence":evidence}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+pub(crate) fn propose_action(
+    tx: &rusqlite::Transaction<'_>,
+    agent: &str,
+    tool: &str,
+    args: Value,
+) -> Result<(String, String)> {
+    ensure!(!tool.is_empty() && tool.len() <= 128, "invalid tool name");
+    let encoded = serde_json::to_string(&args)?;
+    ensure!(encoded.len() <= 65536, "action arguments too large");
+    let (workspace, revision, state): (String, i64, String) = tx
+        .query_row(
+            "SELECT workspace,policy_revision,state FROM agents WHERE id=?1",
+            [agent],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .context("agent not found")?;
+    ensure!(
+        matches!(state.as_str(), "created" | "ready"),
+        "agent cannot propose an action in state {state}"
+    );
+    let id = Uuid::new_v4().to_string();
+    let binding = serde_json::to_vec(
+        &json!({"agent":agent,"action":id,"tool":tool,"args":args,"workspace":workspace,"policy_revision":revision}),
+    )?;
+    let hash = format!("{:x}", Sha256::digest(binding));
+    tx.execute("INSERT INTO actions(id,agent_id,tool,args,action_hash,policy_revision,status) VALUES(?1,?2,?3,?4,?5,?6,'approval_pending')",params![id,agent,tool,encoded,hash,revision])?;
+    tx.execute(
+        "UPDATE agents SET state='awaiting_approval' WHERE id=?1",
+        [agent],
+    )?;
+    event(
+        tx,
+        agent,
+        "approval_requested",
+        json!({"action_id":id,"tool":tool,"action_hash":hash}),
+    )?;
+    Ok((id, hash))
+}
+
+pub(crate) fn event(
+    tx: &rusqlite::Transaction<'_>,
+    agent: &str,
+    kind: &str,
+    data: Value,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO events(agent_id,kind,data) VALUES(?1,?2,?3)",
+        params![agent, kind, serde_json::to_string(&data)?],
+    )?;
+    Ok(())
+}
