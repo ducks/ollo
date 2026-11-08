@@ -33,3 +33,19 @@ Open questions: sandbox availability and policy, safe provider credential transp
 ## Deny-only protocol adapter
 
 Build with `cargo build --bins` and pass the absolute path to `ollo-claux-gate` as Claux’s `--permission-gate`. It validates the versioned request and returns a request-bound denial for every tool call, including calls Claux would otherwise allow. Invalid or oversized input fails closed without printing request contents. It does not consult the Ollo database or approve actions; it exists to exercise the protocol and cannot yet perform useful tool work. The gate is not a sandbox or a substitute for network and filesystem isolation.
+
+### Local protocol smoke test
+
+Build Ollo with `cargo build --bins`, then run:
+
+```sh
+python3 tests/claux_gate_smoke.py /absolute/path/to/claux /absolute/path/to/ollo-claux-gate
+```
+
+The test starts an OpenAI-compatible mock on loopback and runs Claux in a temporary workspace. It requests a file write with Claux's own permission mode set to bypass, checks the Ollo gate's denial, checks that the file was not created, and verifies that the mock model receives the denial. It needs permission to bind a loopback socket and uses no paid model. This is a protocol test, not proof of sandbox isolation or durable approval integration.
+
+### Binding a child request
+
+The gate library can compute a domain-separated SHA-256 binding over the complete validated request, supervisor-owned agent and parent-action IDs, and policy revision. The request ID, tool, input, working directory, read-only flag, and Claux's proposed decision are all included. Input objects use the JSON serialization used by Ollo; this is an Ollo-specific format, not a portable signature protocol. A digest is not a secret or proof of approval, and may reveal low-entropy inputs through guessing. The supervisor must supply and verify the parent identity and current policy; neither comes from the gate request. This binding is not yet stored or used to authorize execution.
+
+A future child-action journal must track requests separately from the parent action: record the binding and decision before responding, consume any exact approval atomically, and preserve uncertain outcomes if Claux or its supervisor exits after permission is granted. Claux's current ten-second gate deadline also means a human cannot be assumed to respond in time. Late approvals must not silently authorize a different request or a replay with a new request ID. Until these lifecycle and isolation boundaries are implemented, the gate always denies.

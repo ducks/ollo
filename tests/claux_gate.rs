@@ -70,3 +70,40 @@ fn executable_fails_closed_without_printing_sensitive_request() {
     assert!(output.stdout.is_empty());
     assert!(output.stderr.is_empty());
 }
+
+#[test]
+fn request_binding_covers_parent_policy_and_exact_request() {
+    fn binding(req: &Value, agent: &str, parent: &str, revision: i64) -> String {
+        let parsed = ollo::claux_gate::parse(&serde_json::to_vec(req).unwrap()).unwrap();
+        ollo::claux_gate::request_binding(&parsed, agent, parent, revision).unwrap()
+    }
+    let agent = uuid::Uuid::new_v4().to_string();
+    let parent = uuid::Uuid::new_v4().to_string();
+    let original = request();
+    let base = binding(&original, &agent, &parent, 1);
+    assert_eq!(base, binding(&original, &agent, &parent, 1));
+    assert_ne!(
+        base,
+        binding(&original, &uuid::Uuid::new_v4().to_string(), &parent, 1)
+    );
+    assert_ne!(
+        base,
+        binding(&original, &agent, &uuid::Uuid::new_v4().to_string(), 1)
+    );
+    assert_ne!(base, binding(&original, &agent, &parent, 2));
+    for (field, value) in [
+        ("request_id", json!(uuid::Uuid::new_v4().to_string())),
+        ("tool", json!("Edit")),
+        ("input", json!({"content": "changed"})),
+        ("cwd", json!("/tmp/elsewhere")),
+        ("read_only", json!(true)),
+        ("proposed_decision", json!("ask")),
+    ] {
+        let mut modified = original.clone();
+        modified[field] = value;
+        assert_ne!(base, binding(&modified, &agent, &parent, 1), "{field}");
+    }
+    let parsed = ollo::claux_gate::parse(&serde_json::to_vec(&original).unwrap()).unwrap();
+    assert!(ollo::claux_gate::request_binding(&parsed, "bad", &parent, 1).is_err());
+    assert!(ollo::claux_gate::request_binding(&parsed, &agent, &parent, 0).is_err());
+}

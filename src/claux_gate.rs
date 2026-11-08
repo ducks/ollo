@@ -6,6 +6,7 @@
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
     path::{Component, Path},
@@ -13,7 +14,7 @@ use std::{
 
 const MAX_REQUEST: usize = 1024 * 1024;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateRequest {
     pub schema_version: u32,
@@ -28,6 +29,30 @@ pub struct GateRequest {
 pub struct GateResponse<'a> {
     pub request_id: &'a str,
     pub decision: &'static str,
+}
+
+/// Bind a validated gate request to its supervising agent, parent action and
+/// policy revision. This is an integrity identifier, not an authorization:
+/// a durable journal and an independent policy check are still required.
+pub fn request_binding(
+    request: &GateRequest,
+    agent: &str,
+    parent_action: &str,
+    policy_revision: i64,
+) -> Result<String> {
+    for id in [agent, parent_action] {
+        let uuid = uuid::Uuid::parse_str(id).context("invalid parent identity")?;
+        ensure!(uuid.get_version_num() == 4, "invalid parent identity");
+    }
+    ensure!(policy_revision > 0, "invalid policy revision");
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "domain": "ollo.claux-gate.request.v1",
+        "agent": agent,
+        "parent_action": parent_action,
+        "policy_revision": policy_revision,
+        "request": request,
+    }))?;
+    Ok(format!("{:x}", Sha256::digest(payload)))
 }
 
 pub fn parse(input: &[u8]) -> Result<GateRequest> {
