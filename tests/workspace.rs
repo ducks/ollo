@@ -145,7 +145,7 @@ fn legacy_agent_requires_explicit_workspace_binding_after_migration() {
     drop(store);
     let db = root.path().join("state.db");
     let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute_batch("ALTER TABLE model_calls DROP COLUMN action_id; ALTER TABLE model_calls DROP COLUMN kind; ALTER TABLE agents DROP COLUMN workspace_device; ALTER TABLE agents DROP COLUMN workspace_inode; PRAGMA user_version=5;").unwrap();
+    conn.execute_batch("DROP TABLE claux_child_requests; ALTER TABLE model_calls DROP COLUMN action_id; ALTER TABLE model_calls DROP COLUMN kind; ALTER TABLE agents DROP COLUMN workspace_device; ALTER TABLE agents DROP COLUMN workspace_inode; PRAGMA user_version=5;").unwrap();
     drop(conn);
     let mut store = Store::open(&db).unwrap();
     let action = store.request_workspace_read(&agent, "file").unwrap();

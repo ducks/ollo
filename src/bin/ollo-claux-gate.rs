@@ -1,6 +1,17 @@
 //! Deny-only fail-safe for Claux `--permission-gate`.
 fn main() -> std::process::ExitCode {
-    match ollo::claux_gate::deny(std::io::stdin().lock(), std::io::stdout().lock()) {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let result = match args.as_slice() {
+        [] => ollo::claux_gate::deny(std::io::stdin().lock(), std::io::stdout().lock()),
+        #[cfg(unix)]
+        [flag, path] if flag == "--socket" => ollo::claux_ipc::forward(
+            std::path::Path::new(path),
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+        ),
+        _ => Err(anyhow::anyhow!("invalid arguments")),
+    };
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         // Requests may contain sensitive input; never print their contents.
         Err(_) => std::process::ExitCode::from(1),
