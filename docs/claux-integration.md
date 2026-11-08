@@ -65,11 +65,11 @@ OLLO_TEST_CLAUX=/absolute/path/to/claux cargo test --offline --test claux_ipc --
 
 The real-Claux test uses a loopback mock model, checks that the write does not occur, and verifies the supervisor's denial record.
 
-The local host has Bubblewrap, but its presence alone does not establish the resource and syscall restrictions required by Ollo’s [security design](security.md). The current development environment presents cgroup v2 as read-only, so a delegated per-worker cgroup could not be established there. No fallback launches Claux on the host; an isolated launcher remains to be implemented and verified.
+The local host has Bubblewrap, but its presence alone does not establish the resource and syscall restrictions required by Ollo’s [security design](security.md). A delegated per-worker cgroup was verified in a disposable user systemd scope. No fallback launches Claux on the host; an isolated launcher remains to be implemented and verified.
 
 ### Worker resource boundary groundwork
 
-On Linux, `worker_cgroup::WorkerCgroup` creates a new child beneath an operator-provided cgroup v2 delegation. It requires kernel-backed cgroup v2, configures and reads back `memory.max`, `memory.swap.max`, `pids.max`, and `cpu.max`, and requires `cgroup.kill`. Setup fails if any control is unavailable. On normal drop it attempts to kill descendants and remove the group; cleanup is best effort, and a crash or asynchronous process teardown can leave a group behind.
+On Linux, `worker_cgroup::WorkerCgroup` creates a new child beneath an operator-provided cgroup v2 delegation. It requires kernel-backed cgroup v2, configures and reads back `memory.max`, `memory.swap.max`, `pids.max`, and `cpu.max`, and requires `cgroup.kill`. Setup fails if any control is unavailable. Explicit shutdown kills descendants, waits for the kernel to report an empty group, and reports failure if removal cannot be confirmed. On drop it makes a best-effort cleanup attempt; a crash or asynchronous process teardown can still leave a group behind.
 
 The resource component can prepare a trusted command to place its child in the group between fork and exec; a placement error aborts process creation. The future launcher must use a fresh command, keep the group alive, enforce the remaining sandbox controls, and handle cleanup after supervisor crashes before execution is safe to enable. This hook does not itself provide a sandbox or authorize a command. Tests against an actual delegated cgroup require a writable test subtree:
 
@@ -77,4 +77,18 @@ The resource component can prepare a trusted command to place its child in the g
 OLLO_TEST_CGROUP=/path/to/delegated/cgroup cargo test --offline --test worker_cgroup -- --ignored
 ```
 
-The test must use a dedicated disposable delegation, not a production workload group. The current development environment exposes cgroup v2 read-only, so this integration test has not been run here.
+The test must use a dedicated disposable delegation, not a production workload group. It passed on this host using a temporary delegated user systemd scope: the test configured real kernel limits, launched a process into the group, killed it through the group, and verified removal.
+
+On a Linux host with a user systemd manager that permits cgroup delegation, one way to create a disposable test scope is:
+
+```sh
+systemd-run --user --scope -p Delegate=yes --working-directory="$PWD" --quiet /bin/sh -ec '
+  cg=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
+  mkdir "$cg/harness"
+  printf 0 > "$cg/harness/cgroup.procs"
+  printf "+cpu +memory +pids" > "$cg/cgroup.subtree_control"
+  OLLO_TEST_CGROUP="$cg" cargo test --offline --test worker_cgroup -- --ignored
+'
+```
+
+Run this from the Ollo repository. The scope must have the CPU, memory, and PID controllers delegated; the command fails if they are unavailable.
