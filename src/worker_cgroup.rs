@@ -9,6 +9,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -78,6 +79,32 @@ impl WorkerCgroup {
         &self.path
     }
 
+    /// Kill all processes and wait for the kernel to report an empty group.
+    /// The caller must treat an error as unresolved cleanup, not success.
+    pub fn shutdown(self, timeout: Duration) -> Result<()> {
+        ensure!(
+            timeout <= Duration::from_secs(30),
+            "cleanup timeout exceeds limit"
+        );
+        fs::write(self.path.join("cgroup.kill"), "1").context("cannot kill worker cgroup")?;
+        let start = Instant::now();
+        loop {
+            let events = fs::read_to_string(self.path.join("cgroup.events"))
+                .context("cannot inspect worker cgroup")?;
+            if !is_populated(&events)? {
+                fs::remove_dir(&self.path).context("cannot remove worker cgroup")?;
+                return Ok(());
+            }
+            ensure!(
+                start.elapsed() < timeout,
+                "worker cgroup is still populated"
+            );
+            std::thread::sleep(
+                Duration::from_millis(10).min(timeout.saturating_sub(start.elapsed())),
+            );
+        }
+    }
+
     /// Arrange for the child to join this group after fork and before exec.
     /// This only applies resource limits: it is not a sandbox or authority to
     /// run a command. The caller must keep the group alive for the worker.
@@ -89,6 +116,25 @@ impl WorkerCgroup {
         attach_before_exec(command, file);
         Ok(())
     }
+}
+
+fn is_populated(events: &str) -> Result<bool> {
+    let mut value = None;
+    for line in events.lines() {
+        let parts: Vec<_> = line.split_whitespace().collect();
+        if parts.first() == Some(&"populated") {
+            ensure!(
+                value.is_none() && parts.len() == 2,
+                "invalid cgroup population status"
+            );
+            value = Some(match parts[1] {
+                "0" => false,
+                "1" => true,
+                _ => anyhow::bail!("invalid cgroup population status"),
+            });
+        }
+    }
+    value.context("missing cgroup population status")
 }
 
 fn attach_before_exec(command: &mut Command, procs: fs::File) {
@@ -133,6 +179,21 @@ impl Drop for WorkerCgroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn population_status_requires_an_unambiguous_kernel_value() {
+        assert!(!is_populated("populated 0\nfrozen 0\n").unwrap());
+        assert!(is_populated("populated 1\n").unwrap());
+        for invalid in [
+            "",
+            "frozen 0",
+            "populated 2",
+            "populated 0 extra",
+            "populated 0\npopulated 1",
+        ] {
+            assert!(is_populated(invalid).is_err());
+        }
+    }
 
     #[test]
     fn placement_runs_before_exec_and_failure_aborts_spawn() {

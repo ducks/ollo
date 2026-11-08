@@ -46,6 +46,7 @@ fn creates_verified_limits_and_removes_group() {
     let mut child = command.spawn().unwrap();
     let members = std::fs::read_to_string(path.join("cgroup.procs")).unwrap();
     assert!(members.lines().any(|line| line == child.id().to_string()));
-    drop(group);
+    group.shutdown(std::time::Duration::from_secs(5)).unwrap();
     assert!(!child.wait().unwrap().success());
+    assert!(!path.exists());
 }
