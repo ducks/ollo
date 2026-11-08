@@ -1,0 +1,39 @@
+//! One durable model turn. Tool actions remain approval-gated and operator-run.
+use crate::{
+    provider,
+    store::Store,
+    workspace::{READ_TOOL, WRITE_NEW_TOOL},
+};
+use anyhow::Result;
+use serde_json::{json, Value};
+
+pub fn tool_schemas(grants: &[String]) -> Vec<Value> {
+    let mut tools = Vec::new();
+    if grants.iter().any(|g| g == READ_TOOL) {
+        tools.push(json!({"type":"function","function":{"name":"workspace_read","description":"Request a bounded UTF-8 file read in the workspace. Requires an operator approval.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}));
+    }
+    if grants.iter().any(|g| g == WRITE_NEW_TOOL) {
+        tools.push(json!({"type":"function","function":{"name":"workspace_write_new","description":"Request creation of a new UTF-8 workspace file. Existing files cannot be replaced. Requires an operator approval.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}}));
+    }
+    tools
+}
+
+pub async fn advance(store: &mut Store, agent: &str) -> Result<Value> {
+    let messages = store.agent_context(agent)?;
+    let tools = tool_schemas(&store.granted_tools(agent)?);
+    let (call, config) = store.begin_agent_call(agent, &messages)?;
+    match provider::complete(&config, &messages, &tools).await {
+        Ok(reply) => {
+            let action = store.finish_agent_decision(agent, &call, &reply)?;
+            Ok(
+                json!({"call_id":call,"action_id":action,"state":store.inspect(agent)?.state,"reply":reply}),
+            )
+        }
+        Err(error) => {
+            store.mark_model_call_uncertain(agent, &call)?;
+            Err(error.context(format!(
+                "model call {call} outcome is uncertain; reconcile before continuing"
+            )))
+        }
+    }
+}

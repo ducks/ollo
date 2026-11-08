@@ -92,6 +92,7 @@ pub async fn complete(
     let mut request = json!({"model":config.model,"messages":messages,"max_tokens":config.max_output_tokens,"stream":false});
     if !tools.is_empty() {
         request["tools"] = json!(tools);
+        request["parallel_tool_calls"] = json!(false);
     }
     let body = serde_json::to_vec(&request)?;
     ensure!(

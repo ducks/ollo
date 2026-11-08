@@ -12,6 +12,14 @@ pub const MAX_READ_BYTES: usize = 8192;
 pub const WRITE_NEW_TOOL: &str = "workspace.write_new";
 pub const MAX_WRITE_BYTES: usize = 8192;
 
+pub(crate) fn canonical_model_tool(name: &str) -> Option<&'static str> {
+    match name {
+        "workspace_read" => Some(READ_TOOL),
+        "workspace_write_new" => Some(WRITE_NEW_TOOL),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ReadArgs {
@@ -51,6 +59,26 @@ fn validate_path(path: &str) -> Result<()> {
         "workspace path must contain only relative normal components"
     );
     Ok(())
+}
+
+/// Validate a model-authored tool proposal before it enters the action journal.
+pub(crate) fn validate_tool_request(tool: &str, args: &serde_json::Value) -> Result<()> {
+    match tool {
+        READ_TOOL => {
+            let input: ReadArgs = serde_json::from_value(args.clone())?;
+            validate_path(&input.path)
+        }
+        WRITE_NEW_TOOL => {
+            let input: WriteArgs = serde_json::from_value(args.clone())?;
+            validate_path(&input.path)?;
+            ensure!(
+                input.content.len() <= MAX_WRITE_BYTES,
+                "workspace content exceeds write limit"
+            );
+            Ok(())
+        }
+        _ => anyhow::bail!("unsupported tool"),
+    }
 }
 
 impl Store {
