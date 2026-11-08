@@ -9,7 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Agent {
@@ -73,6 +73,9 @@ impl ApprovalClient {
     }
     pub fn actions(&self, agent: &str) -> Result<Vec<Value>> {
         self.inner.actions(agent)
+    }
+    pub fn claux_children(&self, agent: &str, parent: &str) -> Result<Vec<Value>> {
+        self.inner.claux_children(agent, parent)
     }
     pub fn decide(
         &mut self,
@@ -192,6 +195,23 @@ impl Store {
                 ALTER TABLE model_calls ADD COLUMN kind TEXT NOT NULL DEFAULT 'manual';
                 ALTER TABLE model_calls ADD COLUMN action_id TEXT REFERENCES actions(id);
                 PRAGMA user_version=7; COMMIT;",
+            )?;
+        }
+        if version < 8 {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                CREATE TABLE claux_child_requests(
+                    parent_action_id TEXT NOT NULL REFERENCES actions(id),
+                    request_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL REFERENCES agents(id),
+                    policy_revision INTEGER NOT NULL,
+                    tool TEXT NOT NULL,
+                    binding TEXT NOT NULL,
+                    decision TEXT NOT NULL CHECK(decision='denied'),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(parent_action_id,request_id)
+                );
+                PRAGMA user_version=8; COMMIT;",
             )?;
         }
         let mut store = Self {
@@ -729,6 +749,59 @@ impl Store {
         self.inspect(agent)?;
         let mut stmt=self.conn.prepare("SELECT id,tool,args,action_hash,policy_revision,status,outcome FROM actions WHERE agent_id=?1 ORDER BY rowid")?;
         let rows=stmt.query_map([agent],|r| {let args:String=r.get(2)?; Ok(json!({"id":r.get::<_,String>(0)?,"tool":r.get::<_,String>(1)?,"args":serde_json::from_str::<Value>(&args).unwrap_or(Value::Null),"action_hash":r.get::<_,String>(3)?,"policy_revision":r.get::<_,i64>(4)?,"status":r.get::<_,String>(5)?,"outcome":r.get::<_,Option<String>>(6)?}))})?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Journal a denial beneath a running Claux worker action. This does not
+    /// dispatch a worker, grant authority, or persist the tool input.
+    pub fn record_claux_denial(
+        &mut self,
+        agent: &str,
+        parent: &str,
+        input: &[u8],
+    ) -> Result<String> {
+        let request = crate::claux_gate::parse(input)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (revision, current, status, state, tool): (i64, i64, String, String, String) = tx.query_row(
+            "SELECT a.policy_revision,g.policy_revision,a.status,g.state,a.tool FROM actions a JOIN agents g ON a.agent_id=g.id WHERE a.id=?1 AND g.id=?2",
+            params![parent, agent], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+        ).context("parent action not found")?;
+        ensure!(
+            status == "started"
+                && state == "running"
+                && revision == current
+                && tool == "claux.worker",
+            "parent is not an active Claux worker"
+        );
+        let binding = crate::claux_gate::request_binding(&request, agent, parent, revision)?;
+        let existing: Option<String> = tx.query_row(
+            "SELECT binding FROM claux_child_requests WHERE parent_action_id=?1 AND request_id=?2",
+            params![parent, request.request_id], |r| r.get(0),
+        ).optional()?;
+        if let Some(previous) = existing {
+            ensure!(
+                previous == binding,
+                "request ID reused with different contents"
+            );
+        } else {
+            tx.execute("INSERT INTO claux_child_requests(parent_action_id,request_id,agent_id,policy_revision,tool,binding,decision) VALUES(?1,?2,?3,?4,?5,?6,'denied')", params![parent,request.request_id,agent,revision,request.tool,binding])?;
+            event(
+                &tx,
+                agent,
+                "claux_child_denied",
+                json!({"parent_action_id":parent,"request_id":request.request_id,"tool":request.tool,"binding":binding}),
+            )?;
+        }
+        tx.commit()?;
+        Ok(binding)
+    }
+
+    pub fn claux_children(&self, agent: &str, parent: &str) -> Result<Vec<Value>> {
+        self.inspect(agent)?;
+        let mut stmt = self.conn.prepare("SELECT request_id,tool,binding,policy_revision,decision,created_at FROM claux_child_requests WHERE agent_id=?1 AND parent_action_id=?2 ORDER BY rowid")?;
+        let rows = stmt.query_map(params![agent,parent], |r| Ok(json!({"request_id":r.get::<_,String>(0)?,"tool":r.get::<_,String>(1)?,"binding":r.get::<_,String>(2)?,"policy_revision":r.get::<_,i64>(3)?,"decision":r.get::<_,String>(4)?,"created_at":r.get::<_,String>(5)?})))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

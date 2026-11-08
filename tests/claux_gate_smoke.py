@@ -11,16 +11,17 @@ import threading
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4):
         raise SystemExit('usage: claux_gate_smoke.py /absolute/path/to/claux /absolute/path/to/ollo-claux-gate')
-    claux, gate = (str(Path(p).resolve(strict=True)) for p in sys.argv[1:])
+    claux, gate = (str(Path(p).resolve(strict=True)) for p in sys.argv[1:3])
+    gate_args = [gate] + (["--socket", str(Path(sys.argv[3]).resolve(strict=True))] if len(sys.argv) == 4 else [])
     requests = []
     with tempfile.TemporaryDirectory(prefix='ollo-claux-smoke-') as tmp:
         home = Path(tmp)
         destination = home / 'should-not-exist.txt'
         gate_response = home / 'gate-response.json'
         wrapper = home / 'gate-wrapper'
-        wrapper.write_text('#!/usr/bin/python3\nimport pathlib, subprocess, sys\nr = subprocess.run([' + repr(gate) + '], input=sys.stdin.buffer.read(), capture_output=True)\npathlib.Path(' + repr(str(gate_response)) + ').write_bytes(r.stdout)\nsys.stdout.buffer.write(r.stdout)\nsys.exit(r.returncode)\n')
+        wrapper.write_text('#!/usr/bin/python3\nimport pathlib, subprocess, sys\nr = subprocess.run([' + repr(gate_args)[1:-1] + '], input=sys.stdin.buffer.read(), capture_output=True)\npathlib.Path(' + repr(str(gate_response)) + ').write_bytes(r.stdout)\nsys.stdout.buffer.write(r.stdout)\nsys.exit(r.returncode)\n')
         wrapper.chmod(0o700)
 
         class Handler(http.server.BaseHTTPRequestHandler):

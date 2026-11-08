@@ -116,3 +116,31 @@ pub fn deny<R: Read, W: Write>(reader: R, mut writer: W) -> Result<()> {
     writer.flush()?;
     Ok(())
 }
+
+/// Supervisor-side bridge: commit a denial before returning a response. The
+/// caller must obtain the parent identity from its own trusted worker state.
+/// This function is not an IPC endpoint and cannot authorize execution.
+pub fn journal_denial<R: Read, W: Write>(
+    store: &mut crate::store::Store,
+    agent: &str,
+    parent: &str,
+    reader: R,
+    mut writer: W,
+) -> Result<()> {
+    let mut input = Vec::new();
+    reader
+        .take((MAX_REQUEST + 1) as u64)
+        .read_to_end(&mut input)?;
+    let request = parse(&input)?;
+    store.record_claux_denial(agent, parent, &input)?;
+    serde_json::to_writer(
+        &mut writer,
+        &GateResponse {
+            request_id: &request.request_id,
+            decision: "deny",
+        },
+    )?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
+}

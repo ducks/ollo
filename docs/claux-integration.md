@@ -1,6 +1,6 @@
 # Claux as an Ollo coding worker
 
-Status: the deny-only gate and concurrent approval client are implemented; the Claux worker and approval bridge are proposed.
+Status: the deny-only gate, concurrent approval client, child journal, Unix-socket transport, and bounded managed listener are implemented; an isolated Claux worker and approval bridge are proposed.
 
 Ollo's purpose is durable objectives, action journals, scheduling, authorization and evaluation. Claux already provides coding-oriented model/tool orchestration, provider integrations, workspace operations, policy modes, output formats, transcripts and managed tasks. A Claux worker could avoid duplicating that coding harness while preserving Ollo as the supervisor.
 
@@ -46,6 +46,35 @@ The test starts an OpenAI-compatible mock on loopback and runs Claux in a tempor
 
 ### Binding a child request
 
-The gate library can compute a domain-separated SHA-256 binding over the complete validated request, supervisor-owned agent and parent-action IDs, and policy revision. The request ID, tool, input, working directory, read-only flag, and Claux's proposed decision are all included. Input objects use the JSON serialization used by Ollo; this is an Ollo-specific format, not a portable signature protocol. A digest is not a secret or proof of approval, and may reveal low-entropy inputs through guessing. The supervisor must supply and verify the parent identity and current policy; neither comes from the gate request. This binding is not yet stored or used to authorize execution.
+The gate library can compute a domain-separated SHA-256 binding over the complete validated request, supervisor-owned agent and parent-action IDs, and policy revision. The request ID, tool, input, working directory, read-only flag, and Claux's proposed decision are all included. Input objects use the JSON serialization used by Ollo; this is an Ollo-specific format, not a portable signature protocol. A digest is not a secret or proof of approval, and may reveal low-entropy inputs through guessing. The supervisor must supply and verify the parent identity and current policy; neither comes from the gate request. The supervisor can store this binding in the deny-only child journal; it is not used to authorize execution.
 
-A future child-action journal must track requests separately from the parent action: record the binding and decision before responding, consume any exact approval atomically, and preserve uncertain outcomes if Claux or its supervisor exits after permission is granted. Claux's current ten-second gate deadline also means a human cannot be assumed to respond in time. Late approvals must not silently authorize a different request or a replay with a new request ID. Until these lifecycle and isolation boundaries are implemented, the gate always denies.
+The initial child journal records only denials beneath an active `claux.worker` action and does not store tool input. Repeating an identical request is idempotent, while reusing its ID with changed content fails. The supervisor-side `journal_denial` API writes the denial before returning the gate response, and an identical request can be retried if delivery fails. Operators can inspect records while the supervisor owns the database with `ollo --db state.db approval claux-children AGENT_ID PARENT_ACTION_ID`. The Unix-socket transport connects this API to the gate executable in socket mode. The supervisor must supply the parent identity; it is never accepted from the worker request. A supervisor-owned `ManagedListener` binds a private temporary socket to one agent and parent, limits total connections, applies an absolute request-read deadline, and removes the socket on drop. The worker lifecycle is not yet implemented. A future journal supporting allowed actions must track requests separately from the parent action: record the binding and decision before responding, consume any exact approval atomically, and preserve uncertain outcomes if Claux or its supervisor exits after permission is granted. Claux's current ten-second gate deadline also means a human cannot be assumed to respond in time. Late approvals must not silently authorize a different request or a replay with a new request ID. Until these lifecycle and isolation boundaries are implemented, the gate always denies.
+
+
+### Unix-socket transport
+
+On Unix, `ollo-claux-gate --socket /absolute/path` forwards one bounded request to a supervisor-owned socket and only returns a matching denial. The supervisor calls `claux_ipc::handle` on an accepted stream with its own agent and parent identifiers; the journal commit precedes the response. Invalid, oversized, mismatched, allowed, unavailable, or timed-out responses fail closed. Claux clears the gate environment and invokes the configured executable without arguments, so its future launcher needs a trusted, fixed gate entry point for the socket.
+
+The transport does not authenticate peers and is safe only for deny-only handling. The managed listener uses a private temporary directory and counts invalid connections against its quota. A worker sandbox still needs to expose the endpoint safely and prevent worker access to the database or host paths. No worker process management, worker network isolation, approval-to-allow path, or automatic retry is implemented.
+
+The socket tests are ignored by default because some sandboxes forbid socket I/O. Run them on a host permitting local Unix sockets and loopback, with a built Claux binary:
+
+```sh
+OLLO_TEST_CLAUX=/absolute/path/to/claux cargo test --offline --test claux_ipc -- --ignored
+```
+
+The real-Claux test uses a loopback mock model, checks that the write does not occur, and verifies the supervisor's denial record.
+
+The local host has Bubblewrap, but its presence alone does not establish the resource and syscall restrictions required by Ollo’s [security design](security.md). The current development environment presents cgroup v2 as read-only, so a delegated per-worker cgroup could not be established there. No fallback launches Claux on the host; an isolated launcher remains to be implemented and verified.
+
+### Worker resource boundary groundwork
+
+On Linux, `worker_cgroup::WorkerCgroup` creates a new child beneath an operator-provided cgroup v2 delegation. It requires kernel-backed cgroup v2, configures and reads back `memory.max`, `memory.swap.max`, `pids.max`, and `cpu.max`, and requires `cgroup.kill`. Setup fails if any control is unavailable. On normal drop it attempts to kill descendants and remove the group; cleanup is best effort, and a crash or asynchronous process teardown can leave a group behind.
+
+The resource component can prepare a trusted command to place its child in the group between fork and exec; a placement error aborts process creation. The future launcher must use a fresh command, keep the group alive, enforce the remaining sandbox controls, and handle cleanup after supervisor crashes before execution is safe to enable. This hook does not itself provide a sandbox or authorize a command. Tests against an actual delegated cgroup require a writable test subtree:
+
+```sh
+OLLO_TEST_CGROUP=/path/to/delegated/cgroup cargo test --offline --test worker_cgroup -- --ignored
+```
+
+The test must use a dedicated disposable delegation, not a production workload group. The current development environment exposes cgroup v2 read-only, so this integration test has not been run here.

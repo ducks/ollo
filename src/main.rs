@@ -198,6 +198,11 @@ enum ApprovalCommand {
     Actions {
         agent: String,
     },
+    /// Inspect recorded Claux child denials while the supervisor owns the database.
+    ClauxChildren {
+        agent: String,
+        parent: String,
+    },
     Allow {
         agent: String,
         action: String,
@@ -238,6 +243,9 @@ async fn main() -> Result<()> {
         let result = match command {
             ApprovalCommand::Inspect { agent } => serde_json::to_value(client.inspect(agent)?)?,
             ApprovalCommand::Actions { agent } => json!(client.actions(agent)?),
+            ApprovalCommand::ClauxChildren { agent, parent } => {
+                json!(client.claux_children(agent, parent)?)
+            }
             ApprovalCommand::Allow {
                 agent,
                 action,
