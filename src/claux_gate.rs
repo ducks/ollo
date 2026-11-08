@@ -1,0 +1,93 @@
+//! Parser and deny-only response for Claux's required permission gate.
+//!
+//! This adapter deliberately cannot approve actions. A future approval bridge
+//! must bind a durable Ollo child action and authority to the request before
+//! it may ever return allow.
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    io::{Read, Write},
+    path::{Component, Path},
+};
+
+const MAX_REQUEST: usize = 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateRequest {
+    pub schema_version: u32,
+    pub request_id: String,
+    pub tool: String,
+    pub input: Value,
+    pub cwd: String,
+    pub read_only: bool,
+    pub proposed_decision: String,
+}
+#[derive(Debug, Serialize)]
+pub struct GateResponse<'a> {
+    pub request_id: &'a str,
+    pub decision: &'static str,
+}
+
+pub fn parse(input: &[u8]) -> Result<GateRequest> {
+    ensure!(
+        input.len() <= MAX_REQUEST,
+        "permission request exceeds size limit"
+    );
+    let request: GateRequest =
+        serde_json::from_slice(input).context("invalid permission request")?;
+    ensure!(
+        request.schema_version == 1,
+        "unsupported permission request version"
+    );
+    let id = uuid::Uuid::parse_str(&request.request_id).context("invalid permission request ID")?;
+    ensure!(
+        id.get_version_num() == 4,
+        "permission request ID must be a random UUID"
+    );
+    ensure!(
+        !request.tool.is_empty()
+            && request.tool.len() <= 128
+            && request
+                .tool
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+        "invalid tool identity"
+    );
+    ensure!(request.input.is_object(), "tool input must be an object");
+    let cwd = Path::new(&request.cwd);
+    ensure!(
+        request.cwd.len() <= 4096
+            && cwd.is_absolute()
+            && !cwd
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir)),
+        "invalid working directory"
+    );
+    ensure!(
+        matches!(request.proposed_decision.as_str(), "allow" | "ask" | "deny"),
+        "invalid proposed decision"
+    );
+    Ok(request)
+}
+
+/// Read exactly one bounded request and emit a denial bound to its ID.
+/// Invalid requests produce no allow response and return an error.
+pub fn deny<R: Read, W: Write>(reader: R, mut writer: W) -> Result<()> {
+    let mut input = Vec::new();
+    reader
+        .take((MAX_REQUEST + 1) as u64)
+        .read_to_end(&mut input)?;
+    let request = parse(&input)?;
+    serde_json::to_writer(
+        &mut writer,
+        &GateResponse {
+            request_id: &request.request_id,
+            decision: "deny",
+        },
+    )?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
+}

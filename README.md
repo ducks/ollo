@@ -4,7 +4,7 @@ Ollo is an early-stage, self-hosted runtime for persistent autonomous agents. Th
 
 ## Current status
 
-This is an incomplete foundation, not yet an autonomous worker. It provides a SQLite agent store, append-only events, action proposals, per-agent capability grants, exact-action approval records, and conservative unknown-outcome recovery. It can make explicitly requested, tool-free model turns through a configurable OpenAI-compatible endpoint and persist their responses and reported usage. Timer and named-event waits persist across restarts; timers currently require an explicit `wake-due` command. Mediated workspace reads and create-only writes are available on Unix after a grant and exact approval. Ollo does **not** yet execute arbitrary commands, run a scheduler service, or meet the research demonstration acceptance test. A single Ollo process may open the database at a time; CLI access is unavailable while another process owns it.
+This is an incomplete foundation, not yet an autonomous worker. It provides a SQLite agent store, append-only events, action proposals, per-agent capability grants, exact-action approval records, and conservative unknown-outcome recovery. It can make explicitly requested model turns through a configurable OpenAI-compatible endpoint and persist their responses and reported usage. The `advance` command exposes granted workspace tools to the model and records a proposed action for separate approval and execution. Timer and named-event waits persist across restarts; timers currently require an explicit `wake-due` command. Mediated workspace reads and create-only writes are available on Unix after a grant and exact approval. Ollo does **not** yet execute arbitrary commands, run a scheduler service, or meet the research demonstration acceptance test. One supervisor owns the database at a time; the separate `approval` client can inspect and decide pending actions while it runs.
 
 ## Development
 
@@ -14,6 +14,8 @@ Requires Rust and Cargo. Run the deterministic tests with:
 cargo test --offline
 cargo clippy --offline --all-targets -- -D warnings
 cargo build --offline
+cargo run --offline -- eval run --suite smoke
+python tests/mock_agent.py     # binds a local loopback port
 python tests/mock_provider.py  # binds a local loopback port
 ```
 
@@ -26,7 +28,11 @@ cargo run -- --db /tmp/ollo-example/state.db create \
 cargo run -- --db /tmp/ollo-example/state.db list
 ```
 
-All CLI output is JSON. Use `ollo --help` for commands. `configure` stores a provider endpoint, model, credential environment-variable name, response limit, timeout and maximum call count. `ask` makes one model request, using the agent objective and previous successful conversation; it does not run an autonomous loop or tools. Credentials are read from the named environment variable at request time and are not stored in configuration. Agent records, model messages and action arguments may contain sensitive information; protect the database and backups. The call-count limit is not a dollar or token spending cap.
+All CLI output is JSON. Use `ollo --help` for commands. `configure` stores a provider endpoint, model, credential environment-variable name, response limit, timeout and maximum call count. `ask` makes one tool-free model request, using the agent objective and previous manual conversation. `advance` makes one model turn and can request a granted workspace read or create-only write; the operator must approve and execute it before the next turn. Neither command runs an autonomous supervisor. Credentials are read from the named environment variable at request time and are not stored in configuration. Agent records, model messages and action arguments may contain sensitive information; protect the database and backups. The call-count limit is not a dollar or token spending cap.
+
+The `ollo-claux-gate` binary implements Claux’s permission-gate protocol as a deny-only adapter. It currently denies every tool call; it does not connect approvals to a Claux worker. See [the integration design](docs/claux-integration.md) for the remaining work and isolation requirements.
+
+For concurrent operator approval, use `ollo --db state.db approval actions AGENT_ID`, followed by `approval allow AGENT_ID ACTION_ID --action-hash HASH --expires-at UNIX_TIME` or `approval deny AGENT_ID ACTION_ID --action-hash HASH`. This client cannot claim actions or run recovery; it does not create or migrate a database. Access is controlled by local operating-system permissions. Do not use the SQLite WAL database on a network filesystem.
 
 Implementation tasks live on the ARF branch in `.arf/specs/`. Run `arf spec list` and `arf spec show roadmap` to inspect them. Specifications describe intended behavior; they do not imply a feature is implemented.
 
@@ -53,3 +59,7 @@ ollo --db state.db logs AGENT_ID
 ```
 
 Providers are trusted code compiled into Ollo; no sandbox is involved. Their availability is currently a local selection input, not a health check. Costs, timeout enforcement, dynamic registration, external operations, and organizations remain unimplemented. See [capability design](docs/capability-architecture.md).
+
+## Runtime evaluations
+
+Run `ollo eval run --suite smoke` for an isolated, deterministic runtime check. It uses scripted model decisions rather than contacting a model; see [evaluation.md](docs/evaluation.md) for the checks, result format, and limits.
