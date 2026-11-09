@@ -92,3 +92,27 @@ systemd-run --user --scope -p Delegate=yes --working-directory="$PWD" --quiet /b
 ```
 
 Run this from the Ollo repository. The scope must have the CPU, memory, and PID controllers delegated; the command fails if they are unavailable.
+
+### Offline seccomp filter groundwork
+
+On Linux x86-64, `worker_seccomp::write_filter` emits a classic BPF filter for an offline worker. It checks the architecture and rejects the x32 ABI, blocks selected high-risk syscalls and new namespaces, permits Unix sockets for the gate, and rejects other socket families. It is a deny-list defense in depth, not a complete sandbox or a guarantee against kernel vulnerabilities. It is not yet connected to a launcher; unsupported architectures have no fallback. The filter must be combined with controlled mounts, a private network namespace, a cgroup, lifecycle management, and authorization.
+
+An opt-in integration test installs the filter inside Bubblewrap and checks Unix sockets, network sockets, namespace creation, and x32 rejection. On a host where Bubblewrap and user scopes work, run:
+
+```sh
+systemd-run --user --scope --working-directory="$PWD" --quiet cargo test --offline --test worker_seccomp -- --ignored
+```
+
+This test passed on the development host. See the [kernel seccomp documentation](https://www.kernel.org/doc/html/latest/userspace-api/seccomp_filter.html) and [Bubblewrap's security notes](https://github.com/containers/bubblewrap#security) for the limits of these controls.
+
+A separate opt-in test combines the cgroup, Bubblewrap, seccomp, and managed gate. It starts the real Claux binary with `--help` inside the sandbox, then uses a scripted process in the same sandbox to send a tool request through the gate and verifies the journaled denial. This validates component compatibility; it is not a Claux model run or a production launcher. Run it in a disposable delegated scope:
+
+```sh
+systemd-run --user --scope -p Delegate=yes --working-directory="$PWD" --quiet /bin/sh -ec '
+  cg=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
+  mkdir "$cg/harness"
+  printf 0 > "$cg/harness/cgroup.procs"
+  printf "+cpu +memory +pids" > "$cg/cgroup.subtree_control"
+  OLLO_TEST_CGROUP="$cg" OLLO_TEST_CLAUX=/absolute/path/to/claux cargo test --offline --test worker_sandbox -- --ignored
+'
+```
