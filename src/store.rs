@@ -29,7 +29,7 @@ pub struct Store {
 /// Narrow operator connection. It cannot claim, dispatch, migrate, or recover
 /// work and does not acquire the supervisor's process lock.
 pub struct ApprovalClient {
-    inner: Store,
+    pub(crate) inner: Store,
 }
 
 impl ApprovalClient {
@@ -73,9 +73,6 @@ impl ApprovalClient {
     }
     pub fn actions(&self, agent: &str) -> Result<Vec<Value>> {
         self.inner.actions(agent)
-    }
-    pub fn claux_children(&self, agent: &str, parent: &str) -> Result<Vec<Value>> {
-        self.inner.claux_children(agent, parent)
     }
     pub fn decide(
         &mut self,
@@ -458,6 +455,107 @@ impl Store {
         self.begin_call(agent, messages, "agent")
     }
 
+    /// Reserve one model call under a running worker. The adapter validates
+    /// provider-specific input using the configuration read in this transaction.
+    pub(crate) fn begin_worker_model_call<F>(
+        &mut self,
+        agent: &str,
+        parent: &str,
+        expected_tool: &str,
+        validate: F,
+    ) -> Result<(String, ProviderConfig, Value)>
+    where
+        F: FnOnce(&ProviderConfig) -> Result<Value>,
+    {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (state, config, max_calls, status, tool, revision, current): (String,String,i64,String,String,i64,i64) = tx.query_row(
+            "SELECT g.state,p.config,p.max_calls,a.status,a.tool,a.policy_revision,g.policy_revision FROM agents g JOIN provider_configs p ON p.agent_id=g.id JOIN actions a ON a.agent_id=g.id WHERE g.id=?1 AND a.id=?2",
+            params![agent,parent], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)),
+        ).context("worker or provider configuration not found")?;
+        ensure!(
+            state == "running"
+                && status == "started"
+                && tool == expected_tool
+                && revision == current,
+            "parent is not an active authorized worker"
+        );
+        let provider: ProviderConfig = serde_json::from_str(&config)?;
+        provider.validate()?;
+        let request = validate(&provider)?;
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM model_calls WHERE agent_id=?1",
+            [agent],
+            |r| r.get(0),
+        )?;
+        ensure!(count < max_calls, "model call budget exhausted");
+        let active:bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM model_calls WHERE action_id=?1 AND kind='worker' AND status='started')",[parent],|r|r.get(0))?;
+        ensure!(!active, "worker already has an active model call");
+        let id = Uuid::new_v4().to_string();
+        let canonical = serde_json::to_vec(&request)?;
+        let metadata = json!({"sha256":format!("{:x}",Sha256::digest(&canonical)),"bytes":canonical.len(),"worker_tool":tool});
+        tx.execute("INSERT INTO model_calls(id,agent_id,config,request,status,kind,action_id) VALUES(?1,?2,?3,?4,'started','worker',?5)",params![id,agent,config,metadata.to_string(),parent])?;
+        event(
+            &tx,
+            agent,
+            "worker_model_started",
+            json!({"call_id":id,"parent_action_id":parent,"worker_tool":tool,"model":provider.model}),
+        )?;
+        tx.commit()?;
+        Ok((id, provider, request))
+    }
+
+    /// A failed or interrupted stream is uncertain and halts its parent.
+    pub(crate) fn finish_worker_model_call(
+        &mut self,
+        agent: &str,
+        parent: &str,
+        call: &str,
+        success: bool,
+        bytes: usize,
+        usage: Option<Value>,
+    ) -> Result<()> {
+        ensure!(bytes <= 2 * 1024 * 1024, "provider response too large");
+        if let Some(value) = &usage {
+            let counts = value.as_object().context("invalid token usage")?;
+            ensure!(
+                counts.len() <= 3
+                    && counts.iter().all(|(name, value)| matches!(
+                        name.as_str(),
+                        "prompt_tokens" | "completion_tokens" | "total_tokens"
+                    ) && value.as_u64().is_some()),
+                "invalid token usage"
+            );
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM actions a JOIN agents g ON g.id=a.agent_id WHERE a.id=?1 AND g.id=?2 AND a.status='started' AND g.state='running' AND a.policy_revision=g.policy_revision)",params![parent,agent],|r|r.get(0))?;
+        ensure!(active, "worker parent is not running");
+        let count=tx.execute("UPDATE model_calls SET status=?4,response=?5 WHERE id=?1 AND agent_id=?2 AND action_id=?3 AND kind='worker' AND status='started'",params![call,agent,parent,if success {"completed"} else {"outcome_unknown"},json!({"bytes":bytes,"usage":usage}).to_string()])?;
+        ensure!(count == 1, "worker model call is not in progress");
+        if !success {
+            tx.execute("UPDATE actions SET status='outcome_unknown' WHERE id=?1 AND agent_id=?2 AND status='started'",params![parent,agent])?;
+            tx.execute(
+                "UPDATE agents SET state='needs_reconciliation' WHERE id=?1",
+                [agent],
+            )?;
+        }
+        event(
+            &tx,
+            agent,
+            if success {
+                "worker_model_completed"
+            } else {
+                "worker_model_outcome_unknown"
+            },
+            json!({"call_id":call,"parent_action_id":parent,"bytes":bytes,"usage":usage}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn begin_call(
         &mut self,
         agent: &str,
@@ -507,7 +605,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let n=tx.execute("UPDATE model_calls SET status='completed',response=?3 WHERE id=?1 AND agent_id=?2 AND status='started'",params![call,agent,response])?;
+        let n=tx.execute("UPDATE model_calls SET status='completed',response=?3 WHERE id=?1 AND agent_id=?2 AND status='started' AND kind='manual'",params![call,agent,response])?;
         ensure!(n == 1, "model call is not in progress");
         tx.execute("UPDATE agents SET state='ready' WHERE id=?1", [agent])?;
         event(
@@ -699,7 +797,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let n=tx.execute("UPDATE model_calls SET status='reconciled' WHERE id=?1 AND agent_id=?2 AND status='outcome_unknown'",params![call,agent])?;
         ensure!(n == 1, "model call does not need reconciliation");
-        tx.execute("UPDATE agents SET state='ready' WHERE id=?1", [agent])?;
+        update_reconciliation_state(&tx, agent)?;
         event(
             &tx,
             agent,
@@ -749,59 +847,6 @@ impl Store {
         self.inspect(agent)?;
         let mut stmt=self.conn.prepare("SELECT id,tool,args,action_hash,policy_revision,status,outcome FROM actions WHERE agent_id=?1 ORDER BY rowid")?;
         let rows=stmt.query_map([agent],|r| {let args:String=r.get(2)?; Ok(json!({"id":r.get::<_,String>(0)?,"tool":r.get::<_,String>(1)?,"args":serde_json::from_str::<Value>(&args).unwrap_or(Value::Null),"action_hash":r.get::<_,String>(3)?,"policy_revision":r.get::<_,i64>(4)?,"status":r.get::<_,String>(5)?,"outcome":r.get::<_,Option<String>>(6)?}))})?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Journal a denial beneath a running Claux worker action. This does not
-    /// dispatch a worker, grant authority, or persist the tool input.
-    pub fn record_claux_denial(
-        &mut self,
-        agent: &str,
-        parent: &str,
-        input: &[u8],
-    ) -> Result<String> {
-        let request = crate::claux_gate::parse(input)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (revision, current, status, state, tool): (i64, i64, String, String, String) = tx.query_row(
-            "SELECT a.policy_revision,g.policy_revision,a.status,g.state,a.tool FROM actions a JOIN agents g ON a.agent_id=g.id WHERE a.id=?1 AND g.id=?2",
-            params![parent, agent], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
-        ).context("parent action not found")?;
-        ensure!(
-            status == "started"
-                && state == "running"
-                && revision == current
-                && tool == "claux.worker",
-            "parent is not an active Claux worker"
-        );
-        let binding = crate::claux_gate::request_binding(&request, agent, parent, revision)?;
-        let existing: Option<String> = tx.query_row(
-            "SELECT binding FROM claux_child_requests WHERE parent_action_id=?1 AND request_id=?2",
-            params![parent, request.request_id], |r| r.get(0),
-        ).optional()?;
-        if let Some(previous) = existing {
-            ensure!(
-                previous == binding,
-                "request ID reused with different contents"
-            );
-        } else {
-            tx.execute("INSERT INTO claux_child_requests(parent_action_id,request_id,agent_id,policy_revision,tool,binding,decision) VALUES(?1,?2,?3,?4,?5,?6,'denied')", params![parent,request.request_id,agent,revision,request.tool,binding])?;
-            event(
-                &tx,
-                agent,
-                "claux_child_denied",
-                json!({"parent_action_id":parent,"request_id":request.request_id,"tool":request.tool,"binding":binding}),
-            )?;
-        }
-        tx.commit()?;
-        Ok(binding)
-    }
-
-    pub fn claux_children(&self, agent: &str, parent: &str) -> Result<Vec<Value>> {
-        self.inspect(agent)?;
-        let mut stmt = self.conn.prepare("SELECT request_id,tool,binding,policy_revision,decision,created_at FROM claux_child_requests WHERE agent_id=?1 AND parent_action_id=?2 ORDER BY rowid")?;
-        let rows = stmt.query_map(params![agent,parent], |r| Ok(json!({"request_id":r.get::<_,String>(0)?,"tool":r.get::<_,String>(1)?,"binding":r.get::<_,String>(2)?,"policy_revision":r.get::<_,i64>(3)?,"decision":r.get::<_,String>(4)?,"created_at":r.get::<_,String>(5)?})))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1071,7 +1116,7 @@ impl Store {
                 evidence
             ],
         )?;
-        tx.execute("UPDATE agents SET state='ready' WHERE id=?1", [agent])?;
+        update_reconciliation_state(&tx, agent)?;
         event(
             &tx,
             agent,
@@ -1081,6 +1126,11 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn update_reconciliation_state(tx: &rusqlite::Transaction<'_>, agent: &str) -> Result<()> {
+    tx.execute("UPDATE agents SET state=CASE WHEN EXISTS(SELECT 1 FROM actions WHERE agent_id=?1 AND status='outcome_unknown') OR EXISTS(SELECT 1 FROM model_calls WHERE agent_id=?1 AND status='outcome_unknown') THEN 'needs_reconciliation' ELSE 'ready' END WHERE id=?1", [agent])?;
+    Ok(())
 }
 
 pub(crate) fn propose_action(
