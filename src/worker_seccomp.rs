@@ -31,7 +31,18 @@ fn deny(program: &mut Vec<libc::sock_filter>, syscall: libc::c_long, result: u32
 
 /// Compile a fixed filter. Only x86-64 is supported; other architectures do
 /// not get a fallback. The caller must install it before executing a worker.
-pub fn write_filter(mut output: impl Write) -> Result<()> {
+pub fn write_filter(output: impl Write) -> Result<()> {
+    write_filter_inner(output, false)
+}
+
+/// Permit IPv4 for a private-network-namespace loopback relay. This filter
+/// does not restrict destinations: never use it without a verified private
+/// network namespace and a separately constrained provider bridge.
+pub fn write_loopback_relay_filter(output: impl Write) -> Result<()> {
+    write_filter_inner(output, true)
+}
+
+fn write_filter_inner(mut output: impl Write, allow_ipv4: bool) -> Result<()> {
     let mut p = vec![
         stmt(LD_W_ABS, 4),
         jump(JMP_JEQ_K, ARCH_X86_64, 1, 0),
@@ -85,14 +96,28 @@ pub fn write_filter(mut output: impl Write) -> Result<()> {
         ),
         stmt(RET_K, ERRNO),
         stmt(LD_W_ABS, 0),
-        // Permit Unix sockets for the gate; reject network socket families.
-        jump(JMP_JEQ_K, libc::SYS_socket as u32, 1, 0),
-        jump(JMP_JEQ_K, libc::SYS_socketpair as u32, 0, 3),
-        stmt(LD_W_ABS, 16),
-        jump(JMP_JEQ_K, libc::AF_UNIX as u32, 1, 0),
-        stmt(RET_K, ERRNO),
-        stmt(RET_K, ALLOW),
+        // Socket family checks follow below.
     ]);
+    if allow_ipv4 {
+        p.extend([
+            jump(JMP_JEQ_K, libc::SYS_socket as u32, 1, 0),
+            jump(JMP_JEQ_K, libc::SYS_socketpair as u32, 0, 4),
+            stmt(LD_W_ABS, 16),
+            jump(JMP_JEQ_K, libc::AF_UNIX as u32, 2, 0),
+            jump(JMP_JEQ_K, libc::AF_INET as u32, 1, 0),
+            stmt(RET_K, ERRNO),
+            stmt(RET_K, ALLOW),
+        ]);
+    } else {
+        p.extend([
+            jump(JMP_JEQ_K, libc::SYS_socket as u32, 1, 0),
+            jump(JMP_JEQ_K, libc::SYS_socketpair as u32, 0, 3),
+            stmt(LD_W_ABS, 16),
+            jump(JMP_JEQ_K, libc::AF_UNIX as u32, 1, 0),
+            stmt(RET_K, ERRNO),
+            stmt(RET_K, ALLOW),
+        ]);
+    }
     for instruction in p {
         output.write_all(&instruction.code.to_ne_bytes())?;
         output.write_all(&[instruction.jt, instruction.jf])?;

@@ -116,3 +116,19 @@ systemd-run --user --scope -p Delegate=yes --working-directory="$PWD" --quiet /b
   OLLO_TEST_CGROUP="$cg" OLLO_TEST_CLAUX=/absolute/path/to/claux cargo test --offline --test worker_sandbox -- --ignored
 '
 ```
+
+### Isolated mock-provider model turn
+
+`tests/worker_model_turn.rs` runs a real Claux one-shot turn inside Bubblewrap with the cgroup, seccomp filter, and managed gate. A test-only `socat` process forwards namespace-local IPv4 loopback traffic through a Unix socket to a mock provider. The provider requests a `Write`; the test verifies that Claux invokes Ollo's gate, the denial is journaled and returned to the model, and no workspace file is created. It makes no paid API calls. Run it in a disposable delegated scope as above, replacing the test command with:
+
+```sh
+OLLO_TEST_CGROUP="$cg" OLLO_TEST_CLAUX=/absolute/path/to/claux cargo test --offline --test worker_model_turn -- --ignored
+```
+
+The relay filter permits IPv4 generally, not just loopback; it is safe for this fixture only because Bubblewrap creates a private network namespace with no external interfaces. The raw relay and mock provider are **test fixtures**, not a production provider channel: they do not enforce endpoint, request, credential, or budget policy. Ollo still has no managed Claux launcher or authorized provider proxy. A real provider bridge must enforce those boundaries and must not rely on the seccomp filter alone to restrict destinations.
+
+### Provider request policy groundwork
+
+`provider_bridge::validate_request` checks a narrow streaming chat request against the supervisor's configured model and output-token cap. It accepts text messages and function tools, rejects other routes and unsupported request fields, and returns parsed JSON for a future bridge to serialize. The test fixture's actual Claux requests are checked against this policy. Worker HTTP headers must not be forwarded to a provider; credentials must be added by the supervisor.
+
+This validator is not an HTTP listener or a provider proxy and does not reserve a durable model-call budget, forward requests, account for usage, or enforce response limits. It is not connected to the fixture relay. Those controls, plus safe streaming and crash handling, must exist before a real provider can be enabled.

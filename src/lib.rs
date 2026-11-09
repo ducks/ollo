@@ -6,6 +6,7 @@ pub mod claux_gate;
 pub mod claux_ipc;
 pub mod eval;
 pub mod provider;
+pub mod provider_bridge;
 pub mod store;
 #[cfg(target_os = "linux")]
 pub mod worker_cgroup;
