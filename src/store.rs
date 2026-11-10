@@ -1073,6 +1073,8 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        #[cfg(target_os = "linux")]
+        crate::worker_cgroup::recover_recorded(self, None)?;
         Ok(pending.len() + calls.len())
     }
 
@@ -1090,6 +1092,11 @@ impl Store {
         ensure!(
             !evidence.trim().is_empty() && evidence.len() <= 4096,
             "reconciliation evidence required"
+        );
+        #[cfg(target_os = "linux")]
+        ensure!(
+            crate::worker_cgroup::recover_recorded(self, Some((agent, action)))? == 0,
+            "worker cgroup cleanup requires operator attention"
         );
         let tx = self
             .conn

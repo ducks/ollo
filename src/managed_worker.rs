@@ -274,6 +274,22 @@ pub fn start(
         });
     }
     store.claim_action(agent, parent)?;
+    // Persist the kernel resource identity before spawning. If the supervisor
+    // dies, recovery can identify the group without trusting a worker path.
+    let group_metadata = fs::metadata(group.path())?;
+    let tx = store.conn.transaction()?;
+    crate::store::event(
+        &tx,
+        agent,
+        "worker_cgroup_allocated",
+        json!({
+            "action_id": parent,
+            "path": group.path(),
+            "device": group_metadata.dev().to_string(),
+            "inode": group_metadata.ino().to_string(),
+        }),
+    )?;
+    tx.commit()?;
     let child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -297,6 +313,15 @@ pub fn start(
 }
 
 impl ManagedWorker {
+    /// Inspect the process and cgroup for supervision and recovery evidence.
+    pub fn process_id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn cgroup_path(&self) -> Option<&Path> {
+        self.group.as_ref().map(|group| group.path())
+    }
+
     fn uncertain(&mut self, store: &mut Store) -> Result<()> {
         let _ = self.child.kill();
         let _ = self.child.wait();
