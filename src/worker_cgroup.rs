@@ -4,8 +4,12 @@ use anyhow::{ensure, Context, Result};
 use std::{
     fs,
     os::{
-        fd::AsRawFd,
-        unix::{ffi::OsStrExt, process::CommandExt},
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::Command,
@@ -137,6 +141,127 @@ fn is_populated(events: &str) -> Result<bool> {
     value.context("missing cgroup population status")
 }
 
+/// Clean up only a recorded worker cgroup whose kernel identity still matches.
+/// The action stays uncertain even after this resource cleanup succeeds.
+pub(crate) fn cleanup_recorded(parent: &Path, path: &Path, device: u64, inode: u64) -> Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid worker cgroup name")?;
+    let suffix = name
+        .strip_prefix("ollo-worker-")
+        .context("invalid worker cgroup name")?;
+    ensure!(
+        Uuid::parse_str(suffix)?.get_version_num() == 4,
+        "invalid worker cgroup name"
+    );
+    ensure!(
+        path.is_absolute() && parent.is_absolute(),
+        "cgroup paths must be absolute"
+    );
+    let parent = match parent.canonicalize() {
+        Ok(parent) => parent,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(
+                path.parent() == Some(parent),
+                "worker cgroup is outside the delegated parent"
+            );
+            return match fs::symlink_metadata(path) {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(other) => Err(other.into()),
+                Ok(_) => Err(e.into()),
+            };
+        }
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        path.parent() == Some(parent.as_path()),
+        "worker cgroup is outside the delegated parent"
+    );
+    let parent_fd = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&parent)?;
+    let mut parent_stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: parent_fd is live and parent_stat points to writable storage.
+    ensure!(
+        unsafe { libc::fstatfs(parent_fd.as_raw_fd(), parent_stat.as_mut_ptr()) } == 0,
+        "cannot inspect delegated cgroup filesystem"
+    );
+    // SAFETY: successful fstatfs initialized parent_stat.
+    ensure!(
+        unsafe { parent_stat.assume_init() }.f_type == CGROUP2_SUPER_MAGIC,
+        "delegated parent is not on cgroup v2"
+    );
+    let dir = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let metadata = dir.metadata()?;
+    ensure!(
+        metadata.dev() == device && metadata.ino() == inode,
+        "worker cgroup identity changed"
+    );
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fd is live and stat points to writable storage.
+    ensure!(
+        unsafe { libc::fstatfs(dir.as_raw_fd(), stat.as_mut_ptr()) } == 0,
+        "cannot inspect cgroup filesystem"
+    );
+    // SAFETY: fstatfs succeeded and initialized stat.
+    ensure!(
+        unsafe { stat.assume_init() }.f_type == CGROUP2_SUPER_MAGIC,
+        "worker group is not on cgroup v2"
+    );
+    fn open_child(dir: &fs::File, name: &std::ffi::CStr, flags: i32) -> Result<fs::File> {
+        // SAFETY: dir and name are valid; the returned descriptor is owned below.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: fd is newly opened and has a single owner.
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+    use std::io::{Read, Write};
+    open_child(&dir, c"cgroup.kill", libc::O_WRONLY)?.write_all(b"1")?;
+    let start = Instant::now();
+    loop {
+        let mut events = String::new();
+        open_child(&dir, c"cgroup.events", libc::O_RDONLY)?
+            .take(4097)
+            .read_to_string(&mut events)?;
+        ensure!(events.len() <= 4096, "invalid cgroup events");
+        if !is_populated(&events)? {
+            break;
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(5),
+            "worker cgroup is still populated"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // A same-user host process could race this final name check. Workers do
+    // not receive the cgroup mount, and the host operator is trusted.
+    let current = fs::symlink_metadata(path)?;
+    ensure!(
+        current.is_dir() && current.dev() == device && current.ino() == inode,
+        "worker cgroup identity changed"
+    );
+    fs::remove_dir(path).context("cannot remove worker cgroup")?;
+    Ok(())
+}
+
 fn attach_before_exec(command: &mut Command, procs: fs::File) {
     // SAFETY: the closure only uses getpid and write, works on a fixed stack
     // buffer, and returns an OS error; it performs no allocation or locking
@@ -176,6 +301,99 @@ impl Drop for WorkerCgroup {
     }
 }
 
+/// Retry cleanup only for resources recorded under unresolved actions. Returns
+/// the number of failures; resource failure never makes an action successful.
+pub(crate) fn recover_recorded(
+    store: &mut crate::store::Store,
+    only: Option<(&str, &str)>,
+) -> Result<usize> {
+    use serde_json::{json, Value};
+    let actions: Vec<(String, String, String)> = {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT agent_id,id,args FROM actions WHERE status='outcome_unknown'")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut failures = 0;
+    for (agent, action, args) in actions {
+        if only.is_some_and(|(a, id)| a != agent || id != action) {
+            continue;
+        }
+        let args: Value = serde_json::from_str(&args)?;
+        let (allocations, cleaned): (Vec<(i64, Value)>, Vec<i64>) = {
+            let mut stmt=store.conn.prepare("SELECT seq,kind,data FROM events WHERE agent_id=?1 AND kind IN ('worker_cgroup_allocated','worker_cgroup_cleaned') ORDER BY seq")?;
+            let rows = stmt.query_map([&agent], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut allocations = Vec::new();
+            let mut cleaned = Vec::new();
+            for row in rows {
+                let (seq, kind, data) = row?;
+                let value: Value = serde_json::from_str(&data)?;
+                if value["action_id"] != action {
+                    continue;
+                }
+                if kind == "worker_cgroup_allocated" {
+                    allocations.push((seq, value));
+                } else if let Some(id) = value["allocation_seq"].as_i64() {
+                    cleaned.push(id);
+                }
+            }
+            (allocations, cleaned)
+        };
+        for (seq, data) in allocations {
+            if cleaned.contains(&seq) {
+                continue;
+            }
+            let attempt = (|| -> Result<()> {
+                let parent = args
+                    .get("cgroup_parent")
+                    .and_then(Value::as_str)
+                    .context("missing delegated parent")?;
+                let path = data
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .context("missing cgroup path")?;
+                let device = data
+                    .get("device")
+                    .and_then(Value::as_str)
+                    .context("missing cgroup device")?
+                    .parse::<u64>()?;
+                let inode = data
+                    .get("inode")
+                    .and_then(Value::as_str)
+                    .context("missing cgroup inode")?
+                    .parse::<u64>()?;
+                cleanup_recorded(Path::new(parent), Path::new(path), device, inode)
+            })();
+            let (kind, reason) = match attempt {
+                Ok(()) => ("worker_cgroup_cleaned", None),
+                Err(error) => {
+                    failures += 1;
+                    (
+                        "worker_cgroup_cleanup_failed",
+                        Some(error.to_string().chars().take(256).collect::<String>()),
+                    )
+                }
+            };
+            let tx = store.conn.transaction()?;
+            crate::store::event(
+                &tx,
+                &agent,
+                kind,
+                json!({"action_id":action,"allocation_seq":seq,"reason":reason}),
+            )?;
+            tx.commit()?;
+        }
+    }
+    Ok(failures)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,6 +411,20 @@ mod tests {
         ] {
             assert!(is_populated(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn cleanup_rejects_wrong_identity_and_non_cgroup_filesystems() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(format!("ollo-worker-{}", Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), "untouched").unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        assert!(cleanup_recorded(root.path(), &path, meta.dev(), meta.ino() + 1).is_err());
+        assert!(cleanup_recorded(root.path(), &path, meta.dev(), meta.ino()).is_err());
+        assert_eq!(fs::read_to_string(path.join("keep")).unwrap(), "untouched");
+        assert!(cleanup_recorded(root.path(), &root.path().join("bad-name"), 0, 0).is_err());
     }
 
     #[test]
