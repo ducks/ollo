@@ -125,6 +125,10 @@ pub fn start(
             && action["status"] == "approved",
         "worker does not match approved action"
     );
+    ensure!(
+        crate::worker_cgroup::recover_planned(store, Some((agent, parent)))? == 0,
+        "worker cgroup intent requires operator attention"
+    );
     let (workspace,dev,ino,config):(String,Option<String>,Option<String>,String)=store.conn.query_row("SELECT g.workspace,g.workspace_device,g.workspace_inode,p.config FROM agents g JOIN provider_configs p ON p.agent_id=g.id WHERE g.id=?1",[agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).context("worker provider configuration unavailable")?;
     let provider_config: ProviderConfig = serde_json::from_str(&config)?;
     provider_config.validate()?;
@@ -167,8 +171,19 @@ pub fn start(
     let gate = claux_ipc::ManagedListener::bind(agent, parent, spec.max_gate_calls)?;
     let provider =
         provider_bridge::ManagedListener::bind(agent, parent, TOOL, spec.max_model_calls)?;
-    let group = WorkerCgroup::create(
+    let planned_path = WorkerCgroup::plan(&spec.cgroup_parent)?;
+    let tx = store.conn.transaction()?;
+    crate::store::event(
+        &tx,
+        agent,
+        "worker_cgroup_planned",
+        json!({"action_id":parent,"path":planned_path}),
+    )?;
+    let plan_seq = tx.last_insert_rowid();
+    tx.commit()?;
+    let group = WorkerCgroup::create_planned(
         &spec.cgroup_parent,
+        &planned_path,
         Limits {
             memory_bytes: spec.memory_bytes,
             max_processes: spec.max_processes,
@@ -284,6 +299,7 @@ pub fn start(
         "worker_cgroup_allocated",
         json!({
             "action_id": parent,
+            "plan_seq": plan_seq,
             "path": group.path(),
             "device": group_metadata.dev().to_string(),
             "inode": group_metadata.ino().to_string(),

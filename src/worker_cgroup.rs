@@ -35,6 +35,35 @@ pub struct WorkerCgroup {
 
 impl WorkerCgroup {
     pub fn create(delegated_parent: &Path, limits: Limits) -> Result<Self> {
+        let path = Self::plan(delegated_parent)?;
+        Self::create_planned(delegated_parent, &path, limits)
+    }
+
+    /// Choose and validate a unique name without creating the cgroup.
+    pub(crate) fn plan(delegated_parent: &Path) -> Result<PathBuf> {
+        let parent = delegated_parent
+            .canonicalize()
+            .context("cgroup parent unavailable")?;
+        let path_c = std::ffi::CString::new(parent.as_os_str().as_bytes())?;
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: path is a valid C string and stat is writable.
+        ensure!(
+            unsafe { libc::statfs(path_c.as_ptr(), stat.as_mut_ptr()) } == 0,
+            "cannot inspect cgroup filesystem"
+        );
+        // SAFETY: statfs succeeded and initialized stat.
+        ensure!(
+            unsafe { stat.assume_init() }.f_type == CGROUP2_SUPER_MAGIC,
+            "parent is not a cgroup v2 filesystem"
+        );
+        Ok(parent.join(format!("ollo-worker-{}", Uuid::new_v4())))
+    }
+
+    pub(crate) fn create_planned(
+        delegated_parent: &Path,
+        path: &Path,
+        limits: Limits,
+    ) -> Result<Self> {
         ensure!(
             limits.memory_bytes > 0
                 && limits.max_processes > 0
@@ -55,9 +84,23 @@ impl WorkerCgroup {
             stat.f_type == CGROUP2_SUPER_MAGIC,
             "parent is not a cgroup v2 filesystem"
         );
-        let path = parent.join(format!("ollo-worker-{}", Uuid::new_v4()));
-        fs::create_dir(&path).context("cannot create delegated worker cgroup")?;
-        let group = Self { path };
+        ensure!(
+            path.parent() == Some(parent.as_path()),
+            "planned cgroup parent changed"
+        );
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("ollo-worker-"))
+            .context("invalid planned cgroup name")?;
+        ensure!(
+            Uuid::parse_str(name)?.get_version_num() == 4,
+            "invalid planned cgroup name"
+        );
+        fs::create_dir(path).context("cannot create delegated worker cgroup")?;
+        let group = Self {
+            path: path.to_path_buf(),
+        };
         group.set_verified("memory.max", &limits.memory_bytes.to_string())?;
         group.set_verified("memory.swap.max", "0")?;
         group.set_verified("pids.max", &limits.max_processes.to_string())?;
@@ -359,6 +402,18 @@ pub(crate) fn recover_recorded(
                     .get("path")
                     .and_then(Value::as_str)
                     .context("missing cgroup path")?;
+                if let Some(plan_seq) = data.get("plan_seq") {
+                    let plan_seq = plan_seq.as_i64().context("invalid cgroup plan reference")?;
+                    let raw: String = store.conn.query_row(
+                        "SELECT data FROM events WHERE seq=?1 AND agent_id=?2 AND kind='worker_cgroup_planned'",
+                        rusqlite::params![plan_seq, agent], |row| row.get(0),
+                    ).context("missing cgroup plan")?;
+                    let plan: Value = serde_json::from_str(&raw)?;
+                    ensure!(
+                        plan["action_id"] == action && plan["path"] == path,
+                        "cgroup allocation does not match its plan"
+                    );
+                }
                 let device = data
                     .get("device")
                     .and_then(Value::as_str)
@@ -388,6 +443,138 @@ pub(crate) fn recover_recorded(
                 kind,
                 json!({"action_id":action,"allocation_seq":seq,"reason":reason}),
             )?;
+            tx.commit()?;
+        }
+    }
+    Ok(failures)
+}
+
+/// Resolve creation intents after interruption. A path without recorded
+/// kernel identity is never killed or removed automatically.
+pub(crate) fn recover_planned(
+    store: &mut crate::store::Store,
+    only: Option<(&str, &str)>,
+) -> Result<usize> {
+    use serde_json::{json, Value};
+    let actions: Vec<(String, String, String, String)> = {
+        let mut stmt=store.conn.prepare("SELECT agent_id,id,args,status FROM actions WHERE status IN ('approved','outcome_unknown')")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut failures = 0;
+    for (agent, action, args, status) in actions {
+        if only.is_some_and(|(a, id)| a != agent || id != action) {
+            continue;
+        }
+        let args: Value = serde_json::from_str(&args)?;
+        let entries: Vec<(i64, String, Value)> = {
+            let mut stmt=store.conn.prepare("SELECT seq,kind,data FROM events WHERE agent_id=?1 AND kind IN ('worker_cgroup_planned','worker_cgroup_allocated','worker_cgroup_cleaned','worker_cgroup_plan_resolved') ORDER BY seq")?;
+            let rows = stmt.query_map([&agent], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut entries = Vec::new();
+            for row in rows {
+                let (seq, kind, data) = row?;
+                let value: Value = serde_json::from_str(&data)?;
+                if value["action_id"] == action {
+                    entries.push((seq, kind, value));
+                }
+            }
+            entries
+        };
+        for (plan_seq, _, plan) in entries
+            .iter()
+            .filter(|(_, kind, _)| kind == "worker_cgroup_planned")
+        {
+            if entries.iter().any(|(_, kind, data)| {
+                kind == "worker_cgroup_plan_resolved"
+                    && data["plan_seq"].as_i64() == Some(*plan_seq)
+            }) {
+                continue;
+            }
+            let allocation = entries.iter().find(|(_, kind, data)| {
+                kind == "worker_cgroup_allocated" && data["plan_seq"].as_i64() == Some(*plan_seq)
+            });
+            let attempt = (|| -> Result<()> {
+                if let Some((allocation_seq, _, _)) = allocation {
+                    ensure!(
+                        entries
+                            .iter()
+                            .any(|(_, kind, data)| kind == "worker_cgroup_cleaned"
+                                && data["allocation_seq"].as_i64() == Some(*allocation_seq)),
+                        "recorded cgroup has not been cleaned"
+                    );
+                    return Ok(());
+                }
+                let path = Path::new(
+                    plan.get("path")
+                        .and_then(Value::as_str)
+                        .context("missing planned path")?,
+                );
+                let parent = Path::new(
+                    args.get("cgroup_parent")
+                        .and_then(Value::as_str)
+                        .context("missing delegated parent")?,
+                );
+                ensure!(
+                    path.is_absolute() && parent.is_absolute(),
+                    "invalid cgroup path"
+                );
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.strip_prefix("ollo-worker-"))
+                    .context("invalid planned cgroup name")?;
+                ensure!(
+                    Uuid::parse_str(name)?.get_version_num() == 4,
+                    "invalid planned cgroup name"
+                );
+                match parent.canonicalize() {
+                    Ok(actual) => ensure!(
+                        path.parent() == Some(actual.as_path()),
+                        "planned cgroup is outside delegated parent"
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => ensure!(
+                        path.parent() == Some(parent),
+                        "planned parent cannot be verified"
+                    ),
+                    Err(e) => return Err(e.into()),
+                }
+                match fs::symlink_metadata(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e.into()),
+                    Ok(_) => anyhow::bail!("planned cgroup exists without recorded identity"),
+                }
+            })();
+            let tx = store.conn.transaction()?;
+            match attempt {
+                Ok(()) => crate::store::event(
+                    &tx,
+                    &agent,
+                    "worker_cgroup_plan_resolved",
+                    json!({"action_id":action,"plan_seq":plan_seq}),
+                )?,
+                Err(error) => {
+                    failures += 1;
+                    if status == "approved" {
+                        tx.execute("UPDATE actions SET status='outcome_unknown' WHERE id=?1 AND status='approved'",[&action])?;
+                        tx.execute(
+                            "UPDATE agents SET state='needs_reconciliation' WHERE id=?1",
+                            [&agent],
+                        )?;
+                    }
+                    crate::store::event(
+                        &tx,
+                        &agent,
+                        "worker_cgroup_plan_unverified",
+                        json!({"action_id":action,"plan_seq":plan_seq,"reason":error.to_string().chars().take(256).collect::<String>()}),
+                    )?;
+                }
+            }
             tx.commit()?;
         }
     }
