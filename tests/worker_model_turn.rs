@@ -8,10 +8,8 @@ use ollo::{
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{net::UnixListener, process::CommandExt},
-    },
+    net::TcpListener,
+    os::{fd::AsRawFd, unix::process::CommandExt},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -24,8 +22,27 @@ fn real_claux_model_turn_uses_scoped_mock_and_journaled_gate() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        upstream.local_addr().unwrap()
+    );
     let mut store = Store::open(&root.path().join("db")).unwrap();
     let agent = store.create_agent("fixture", &workspace).unwrap();
+    store
+        .configure_provider(
+            &agent,
+            &ollo::provider::ProviderConfig {
+                endpoint,
+                model: "fixture-model".into(),
+                credential_env: None,
+                max_output_tokens: 16384,
+                timeout_seconds: 10,
+            },
+            2,
+        )
+        .unwrap();
     store.grant(&agent, "claux.worker").unwrap();
     let parent = store.propose(&agent, "claux.worker", json!({})).unwrap();
     let hash = store.actions(&agent).unwrap()[0]["action_hash"]
@@ -37,15 +54,14 @@ fn real_claux_model_turn_uses_scoped_mock_and_journaled_gate() {
         .unwrap();
     store.claim_action(&agent, &parent).unwrap();
     let mut gate = ManagedListener::bind(&agent, &parent, 1).unwrap();
-    let provider_path = root.path().join("provider.sock");
-    let provider = UnixListener::bind(&provider_path).unwrap();
-    provider.set_nonblocking(true).unwrap();
+    let mut provider =
+        ollo::provider_bridge::ManagedListener::bind(&agent, &parent, "claux.worker", 2).unwrap();
     let provider_thread = std::thread::spawn(move || {
         let mut messages = Vec::new();
         let start = Instant::now();
         for n in 0..2 {
             let mut stream = loop {
-                match provider.accept() {
+                match upstream.accept() {
                     Ok((s, _)) => break s,
                     Err(e)
                         if e.kind() == std::io::ErrorKind::WouldBlock
@@ -167,7 +183,7 @@ finally:
     ])
     .arg(gate.path())
     .args(["/run/ollo/gate.sock", "--ro-bind"])
-    .arg(&provider_path)
+    .arg(provider.path())
     .args(["/run/ollo/provider.sock", "--ro-bind"])
     .arg(&claux)
     .args(["/run/ollo/claux", "--ro-bind"])
@@ -201,30 +217,29 @@ finally:
     }
     let mut child = cmd.spawn().unwrap();
     let start = Instant::now();
-    loop {
-        match gate.serve_ready(&mut store) {
-            Ok(true) => break,
-            Ok(false) if start.elapsed() < Duration::from_secs(25) => {
-                if child.try_wait().unwrap().is_some() {
-                    let out = child.wait_with_output().unwrap();
-                    panic!(
-                        "worker exited: {}; provider: {:?}",
-                        String::from_utf8_lossy(&out.stderr),
-                        provider_thread.join().map(|m| m[1]["messages"]
-                            .as_array()
-                            .unwrap()
-                            .last()
-                            .cloned())
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            other => {
-                let _ = child.kill();
-                let out = child.wait_with_output().unwrap();
-                panic!("gate {other:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut gate_done = false;
+    let mut calls = 0;
+    while !gate_done || calls < 2 {
+        if !gate_done {
+            match gate.serve_ready(&mut store) {
+                Ok(true) => gate_done = true,
+                Ok(false) => {}
+                Err(e) => panic!("gate failed: {e}"),
             }
         }
+        if calls < 2 && runtime.block_on(provider.serve_ready(&mut store)).unwrap() {
+            calls += 1;
+        }
+        if start.elapsed() >= Duration::from_secs(25) || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "worker ended before bridge completed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
     let out = child.wait_with_output().unwrap();
     assert!(
@@ -257,5 +272,11 @@ finally:
         store.claux_children(&agent, &parent).unwrap()[0]["tool"],
         "Write"
     );
+    assert_eq!(store.model_calls(&agent).unwrap().len(), 2);
+    assert!(store
+        .model_calls(&agent)
+        .unwrap()
+        .iter()
+        .all(|c| c["status"] == "completed"));
     group.shutdown(Duration::from_secs(5)).unwrap();
 }
