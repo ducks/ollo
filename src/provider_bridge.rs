@@ -263,12 +263,42 @@ pub async fn serve_one<R: std::io::Read, W: std::io::Write>(
     parent: &str,
     worker_tool: &str,
     reader: R,
-    mut writer: W,
+    writer: W,
 ) -> Result<()> {
+    serve_one_with_timeout(
+        store,
+        agent,
+        parent,
+        worker_tool,
+        reader,
+        writer,
+        std::time::Duration::from_secs(600),
+    )
+    .await
+}
+
+async fn serve_one_with_timeout<R: std::io::Read, W: std::io::Write>(
+    store: &mut Store,
+    agent: &str,
+    parent: &str,
+    worker_tool: &str,
+    reader: R,
+    mut writer: W,
+    deadline: std::time::Duration,
+) -> Result<()> {
+    let started = std::time::Instant::now();
     let (method, path, body) = read_http(reader)?;
     let (call, config, request) =
         reserve(store, agent, parent, worker_tool, &method, &path, &body)?;
-    let result = fetch_stream(&config, &request).await;
+    let result = match tokio::time::timeout(
+        deadline.saturating_sub(started.elapsed()),
+        fetch_stream(&config, &request),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!("provider deadline exceeded")),
+    };
     match result {
         Ok((payload, usage)) => {
             finish(store, agent, parent, &call, true, payload.len(), usage)?;
@@ -385,3 +415,129 @@ mod tests {
         }
     }
 }
+
+#[cfg(unix)]
+mod listener {
+    use super::*;
+    use std::{
+        io::{self, Read},
+        os::unix::net::{UnixListener, UnixStream},
+        path::{Path, PathBuf},
+        time::{Duration, Instant},
+    };
+
+    struct DeadlineReader {
+        stream: UnixStream,
+        deadline: Instant,
+    }
+    impl Read for DeadlineReader {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "request deadline exceeded",
+                ));
+            }
+            self.stream.set_read_timeout(Some(left))?;
+            self.stream.read(bytes)
+        }
+    }
+
+    /// Private, quota-limited listener owned by a single supervisor and parent.
+    pub struct ManagedListener {
+        listener: UnixListener,
+        _directory: tempfile::TempDir,
+        path: PathBuf,
+        agent: String,
+        parent: String,
+        worker_tool: String,
+        remaining: usize,
+    }
+    impl ManagedListener {
+        pub fn bind(
+            agent: &str,
+            parent: &str,
+            worker_tool: &str,
+            max_connections: usize,
+        ) -> Result<Self> {
+            ensure!(
+                (1..=10000).contains(&max_connections),
+                "invalid connection limit"
+            );
+            for id in [agent, parent] {
+                ensure!(
+                    uuid::Uuid::parse_str(id)?.get_version_num() == 4,
+                    "invalid parent identity"
+                );
+            }
+            ensure!(
+                !worker_tool.is_empty()
+                    && worker_tool.len() <= 128
+                    && worker_tool
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+                "invalid worker identity"
+            );
+            let directory = tempfile::Builder::new()
+                .prefix("ollo-provider-")
+                .tempdir()?;
+            let path = directory.path().join("provider.sock");
+            let listener = UnixListener::bind(&path)?;
+            listener.set_nonblocking(true)?;
+            Ok(Self {
+                listener,
+                _directory: directory,
+                path,
+                agent: agent.into(),
+                parent: parent.into(),
+                worker_tool: worker_tool.into(),
+                remaining: max_connections,
+            })
+        }
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+        pub fn remaining(&self) -> usize {
+            self.remaining
+        }
+        /// Process one ready connection; failures consume quota and fail closed.
+        pub async fn serve_ready(&mut self, store: &mut Store) -> Result<bool> {
+            self.serve_ready_with_timeout(store, Duration::from_secs(600))
+                .await
+        }
+
+        pub async fn serve_ready_with_timeout(
+            &mut self,
+            store: &mut Store,
+            timeout: Duration,
+        ) -> Result<bool> {
+            ensure!(!timeout.is_zero(), "worker deadline exceeded");
+            ensure!(self.remaining > 0, "connection limit exhausted");
+            let stream = match self.listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => return Err(e.into()),
+            };
+            self.remaining -= 1;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+            let reader = DeadlineReader {
+                stream: stream.try_clone()?,
+                deadline: Instant::now() + Duration::from_secs(5).min(timeout),
+            };
+            super::serve_one_with_timeout(
+                store,
+                &self.agent,
+                &self.parent,
+                &self.worker_tool,
+                reader,
+                stream,
+                timeout,
+            )
+            .await?;
+            Ok(true)
+        }
+    }
+}
+#[cfg(unix)]
+pub use listener::ManagedListener;

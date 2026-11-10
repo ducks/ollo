@@ -42,6 +42,21 @@ enum Command {
     Advance {
         agent: String,
     },
+    /// Propose an isolated Claux worker; a grant and exact approval are required.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    WorkerRequest {
+        agent: String,
+        #[arg(long)]
+        spec: PathBuf,
+    },
+    /// Run an approved isolated Claux worker until it exits or requires reconciliation.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    WorkerExecute {
+        agent: String,
+        action: String,
+        #[arg(long)]
+        spec: PathBuf,
+    },
     /// List the local proof-of-concept capability providers.
     CapabilityList,
     /// Bind an existing agent's workspace identity after migration or replacement.
@@ -277,6 +292,26 @@ async fn main() -> Result<()> {
         } => json!({"id":store.create_agent(&objective,&workspace)?}),
         Command::List => serde_json::to_value(store.list()?)?,
         Command::Advance { agent } => ollo::agent::advance(&mut store, &agent).await?,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        Command::WorkerRequest { agent, spec } => {
+            let spec = load_worker_spec(&spec)?;
+            json!({"action_id": store.propose(&agent, "claux.worker", serde_json::to_value(spec)?)?})
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        Command::WorkerExecute {
+            agent,
+            action,
+            spec,
+        } => {
+            let spec = load_worker_spec(&spec)?;
+            let mut worker = ollo::managed_worker::start(&mut store, &agent, &action, &spec)?;
+            loop {
+                if let Some(result) = worker.poll(&mut store).await? {
+                    break result;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
         Command::PinWorkspace { agent } => {
             store.pin_workspace(&agent)?;
             json!({"pinned":true})
@@ -445,4 +480,15 @@ async fn main() -> Result<()> {
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn load_worker_spec(path: &std::path::Path) -> Result<ollo::managed_worker::LaunchSpec> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(16385)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= 16384, "worker spec exceeds size limit");
+    serde_json::from_slice(&bytes).context("invalid worker spec")
 }

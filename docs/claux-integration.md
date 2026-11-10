@@ -1,6 +1,6 @@
 # Claux as an Ollo coding worker
 
-Status: the deny-only gate, concurrent approval client, child journal, Unix-socket transport, and bounded managed listener are implemented; an isolated Claux worker and approval bridge are proposed.
+Status: an experimental, explicitly approved Linux x86-64 Claux worker, managed provider and gate listeners, and provider bridge are implemented. The worker workspace is read-only and every tool request is denied. This is not yet a production-ready or autonomous coding worker.
 
 Ollo's purpose is durable objectives, action journals, scheduling, authorization and evaluation. Claux already provides coding-oriented model/tool orchestration, provider integrations, workspace operations, policy modes, output formats, transcripts and managed tasks. A Claux worker could avoid duplicating that coding harness while preserving Ollo as the supervisor.
 
@@ -12,7 +12,7 @@ Claux's native filesystem workspace policy and Bash Landlock workspace-write pol
 
 Claux's optional permission-check hooks ignore failed or invalid responses. The new `--permission-gate` is a distinct fail-closed one-shot interface: it sends the exact tool input, working directory and a unique request ID to a trusted executable, and rejects invalid, failed, timed-out or mismatched responses. It blocks nested agent/task/MCP management and refuses configured plugins and MCP servers. The gate is synchronous with a ten-second deadline, so it is not a durable approval queue; Ollo still needs a bridge that journals a bounded child action, handles human availability and binds an exact approval to the gate request. `--event-log` records metadata-only lifecycle events; the separate transcript may contain sensitive content. Neither is a transactional action journal.
 
-## Proposed first worker
+## Worker design and remaining requirements
 
 1. Ollo records a bounded coding task, binary digest, configuration revision, workspace identity, tool permissions and timeout as an approval-gated action before launch.
 2. A verified OS-isolated environment contains the worker, workspace, secrets and network according to explicit policy. No Docker socket or unrelated host paths are mounted. If the required isolation cannot be enforced, launch fails closed. Any provider credential/network access must be a narrow, separately controlled channel, not unrestricted tool access.
@@ -48,14 +48,14 @@ The test starts an OpenAI-compatible mock on loopback and runs Claux in a tempor
 
 The gate library can compute a domain-separated SHA-256 binding over the complete validated request, supervisor-owned agent and parent-action IDs, and policy revision. The request ID, tool, input, working directory, read-only flag, and Claux's proposed decision are all included. Input objects use the JSON serialization used by Ollo; this is an Ollo-specific format, not a portable signature protocol. A digest is not a secret or proof of approval, and may reveal low-entropy inputs through guessing. The supervisor must supply and verify the parent identity and current policy; neither comes from the gate request. The supervisor can store this binding in the deny-only child journal; it is not used to authorize execution.
 
-The initial child journal records only denials beneath an active `claux.worker` action and does not store tool input. Repeating an identical request is idempotent, while reusing its ID with changed content fails. The supervisor-side `journal_denial` API writes the denial before returning the gate response, and an identical request can be retried if delivery fails. Operators can inspect records while the supervisor owns the database with `ollo --db state.db approval claux-children AGENT_ID PARENT_ACTION_ID`. The Unix-socket transport connects this API to the gate executable in socket mode. The supervisor must supply the parent identity; it is never accepted from the worker request. A supervisor-owned `ManagedListener` binds a private temporary socket to one agent and parent, limits total connections, applies an absolute request-read deadline, and removes the socket on drop. The worker lifecycle is not yet implemented. A future journal supporting allowed actions must track requests separately from the parent action: record the binding and decision before responding, consume any exact approval atomically, and preserve uncertain outcomes if Claux or its supervisor exits after permission is granted. Claux's current ten-second gate deadline also means a human cannot be assumed to respond in time. Late approvals must not silently authorize a different request or a replay with a new request ID. Until these lifecycle and isolation boundaries are implemented, the gate always denies.
+The initial child journal records only denials beneath an active `claux.worker` action and does not store tool input. Repeating an identical request is idempotent, while reusing its ID with changed content fails. The supervisor-side `journal_denial` API writes the denial before returning the gate response, and an identical request can be retried if delivery fails. Operators can inspect records while the supervisor owns the database with `ollo --db state.db approval claux-children AGENT_ID PARENT_ACTION_ID`. The Unix-socket transport connects this API to the gate executable in socket mode. The supervisor must supply the parent identity; it is never accepted from the worker request. A supervisor-owned `ManagedListener` binds a private temporary socket to one agent and parent, limits total connections, applies an absolute request-read deadline, and removes the socket on drop. The experimental launcher manages one worker lifecycle and marks interruptions for reconciliation. A future journal supporting allowed actions must track requests separately from the parent action: record the binding and decision before responding, consume any exact approval atomically, and preserve uncertain outcomes if Claux or its supervisor exits after permission is granted. Claux's current ten-second gate deadline also means a human cannot be assumed to respond in time. Late approvals must not silently authorize a different request or a replay with a new request ID. Until these lifecycle and isolation boundaries are implemented, the gate always denies.
 
 
 ### Unix-socket transport
 
-On Unix, `ollo-claux-gate --socket /absolute/path` forwards one bounded request to a supervisor-owned socket and only returns a matching denial. The supervisor calls `claux_ipc::handle` on an accepted stream with its own agent and parent identifiers; the journal commit precedes the response. Invalid, oversized, mismatched, allowed, unavailable, or timed-out responses fail closed. Claux clears the gate environment and invokes the configured executable without arguments, so its future launcher needs a trusted, fixed gate entry point for the socket.
+On Unix, `ollo-claux-gate --socket /absolute/path` forwards one bounded request to a supervisor-owned socket and only returns a matching denial. The supervisor calls `claux_ipc::handle` on an accepted stream with its own agent and parent identifiers; the journal commit precedes the response. Invalid, oversized, mismatched, allowed, unavailable, or timed-out responses fail closed. Claux clears the gate environment and invokes the configured executable without arguments, so the launcher provides a fixed gate entry point for the socket.
 
-The transport does not authenticate peers and is safe only for deny-only handling. The managed listener uses a private temporary directory and counts invalid connections against its quota. A worker sandbox still needs to expose the endpoint safely and prevent worker access to the database or host paths. No worker process management, worker network isolation, approval-to-allow path, or automatic retry is implemented.
+The transport does not authenticate peers and is safe only for deny-only handling. The managed listener uses a private temporary directory and counts invalid connections against its quota. The experimental launcher mounts the gate endpoint into the private network and mount namespaces, while the database is not mounted. There is no approval-to-allow path or automatic retry.
 
 The socket tests are ignored by default because some sandboxes forbid socket I/O. Run them on a host permitting local Unix sockets and loopback, with a built Claux binary:
 
@@ -65,7 +65,7 @@ OLLO_TEST_CLAUX=/absolute/path/to/claux cargo test --offline --test claux_ipc --
 
 The real-Claux test uses a loopback mock model, checks that the write does not occur, and verifies the supervisor's denial record.
 
-The local host has Bubblewrap, but its presence alone does not establish the resource and syscall restrictions required by Ollo’s [security design](security.md). A delegated per-worker cgroup was verified in a disposable user systemd scope. No fallback launches Claux on the host; an isolated launcher remains to be implemented and verified.
+The local host has Bubblewrap, but its presence alone does not establish the resource and syscall restrictions required by Ollo’s [security design](security.md). A delegated per-worker cgroup was verified in a disposable user systemd scope. No fallback launches Claux on the host. The experimental launcher has a real-process mock-provider test, but its `/usr` mount is the host filesystem rather than a pinned image and it is not production-ready.
 
 ### Worker resource boundary groundwork
 
@@ -95,7 +95,7 @@ Run this from the Ollo repository. The scope must have the CPU, memory, and PID 
 
 ### Offline seccomp filter groundwork
 
-On Linux x86-64, `worker_seccomp::write_filter` emits a classic BPF filter for an offline worker. It checks the architecture and rejects the x32 ABI, blocks selected high-risk syscalls and new namespaces, permits Unix sockets for the gate, and rejects other socket families. It is a deny-list defense in depth, not a complete sandbox or a guarantee against kernel vulnerabilities. It is not yet connected to a launcher; unsupported architectures have no fallback. The filter must be combined with controlled mounts, a private network namespace, a cgroup, lifecycle management, and authorization.
+On Linux x86-64, `worker_seccomp::write_filter` emits a classic BPF filter for an offline worker. It checks the architecture and rejects the x32 ABI, blocks selected high-risk syscalls and new namespaces, permits Unix sockets for the gate, and rejects other socket families. It is a deny-list defense in depth, not a complete sandbox or a guarantee against kernel vulnerabilities. The launcher uses the IPv4 relay variant of this filter; unsupported architectures have no fallback. The filter must be combined with controlled mounts, a private network namespace, a cgroup, lifecycle management, and authorization.
 
 An opt-in integration test installs the filter inside Bubblewrap and checks Unix sockets, network sockets, namespace creation, and x32 rejection. On a host where Bubblewrap and user scopes work, run:
 
@@ -125,14 +125,42 @@ systemd-run --user --scope -p Delegate=yes --working-directory="$PWD" --quiet /b
 OLLO_TEST_CGROUP="$cg" OLLO_TEST_CLAUX=/absolute/path/to/claux cargo test --offline --test worker_model_turn -- --ignored
 ```
 
-The relay filter permits IPv4 generally, not just loopback; it is safe for this fixture only because Bubblewrap creates a private network namespace with no external interfaces. The namespace-local raw relay and mock provider are **test fixtures**. The host-side supervisor bridge validates and journals mock requests; the relay itself does not enforce policy. Ollo still has no managed Claux launcher or production listener. A real provider channel must protect its socket, enforce absolute connection deadlines, and must not rely on the seccomp filter alone to restrict destinations.
+The relay filter permits IPv4 generally, not just loopback; it is safe for this fixture only because Bubblewrap creates a private network namespace with no external interfaces. The namespace-local raw relay and mock provider are **test fixtures**. The host-side supervisor bridge validates and journals mock requests; the relay itself does not enforce policy. The experimental launcher now uses a managed provider listener with a private socket and request deadline. It must not rely on the seccomp filter alone to restrict destinations.
 
 ### Provider request policy groundwork
 
 `provider_bridge::validate_request` checks a narrow streaming chat request against the supervisor's configured model and output-token cap. It accepts text messages and function tools, rejects other routes and unsupported request fields, and returns parsed JSON for a future bridge to serialize. The test fixture's actual Claux requests are checked against this policy. Worker HTTP headers must not be forwarded to a provider; credentials must be added by the supervisor.
 
-The supervisor bridge now parses a bounded HTTP request, validates it against the configured model, atomically reserves a call beneath the active worker, and sends a fresh request to the fixed configured endpoint without forwarding worker headers. Credentials are resolved by the supervisor. It buffers a bounded SSE response, checks for completion, records available token usage, and only then replays it to the worker; it does not yet provide live streaming. Failed or interrupted calls consume the call budget and require reconciliation. The isolated Claux fixture now routes its mock calls through this bridge. A production listener and managed launcher are still missing, and dollar budgets and comprehensive usage accounting are not implemented.
+The supervisor bridge now parses a bounded HTTP request, validates it against the configured model, atomically reserves a call beneath the active worker, and sends a fresh request to the fixed configured endpoint without forwarding worker headers. Credentials are resolved by the supervisor. It buffers a bounded SSE response, checks for completion, records available token usage, and only then replays it to the worker; it does not yet provide live streaming. Failed or interrupted calls consume the call budget and require reconciliation. The isolated Claux fixture now routes its mock calls through this bridge. The managed listener and launcher are experimental; dollar budgets and comprehensive usage accounting are not implemented.
 
 Worker model-call records use a generic lifecycle and retain the actual parent tool identity (for example, `claux.worker`) in audit metadata. The supervisor, not a worker request, selects the expected worker type, and reservation checks it against the already approved and running parent. Claux-specific gate parsing and denial journaling live in the Claux adapter; the existing `claux_child_requests` table remains for schema compatibility. If both a parent and model call become uncertain, reconciling one does not clear the other's reconciliation requirement.
 
-The bridge buffers the complete bounded SSE response before replaying it; this is not live streaming. Its caller must enforce absolute transport deadlines, own the listener, and stop the worker if dispatch fails or becomes uncertain. It is not yet a production-managed launcher.
+The bridge buffers the complete bounded SSE response before replaying it; this is not live streaming. The managed listener supplies a request deadline and the launcher stops the worker when dispatch fails or becomes uncertain. It is not yet a production-ready launcher.
+
+
+## Running the experimental worker
+
+The launcher requires Linux x86-64, Bubblewrap at `/usr/bin/bwrap`, socat at `/usr/bin/socat`, the host `/usr` and `/lib` layout used by the launcher, and a writable delegated cgroup v2 subtree with CPU, memory, and PID controllers. Build Ollo and use an absolute path to a Claux binary and to `target/debug/ollo-claux-gate`. Configure the agent's provider and call-count budget first. The supervisor reads provider credentials from its configured environment variable; the worker receives only a local placeholder.
+
+Create a JSON spec containing the following fields, replacing the paths, hashes, and values for the host. `claux_sha256` and `gate_sha256` are the lowercase output of `sha256sum` for the respective binaries. Prompt contents and paths are stored in the action journal.
+
+```json
+{
+  "claux_path": "/absolute/path/to/claux",
+  "claux_sha256": "<sha256>",
+  "gate_path": "/absolute/path/to/ollo-claux-gate",
+  "gate_sha256": "<sha256>",
+  "cgroup_parent": "/path/to/delegated/cgroup",
+  "prompt": "Describe the supplied objective.",
+  "timeout_seconds": 60,
+  "memory_bytes": 536870912,
+  "max_processes": 32,
+  "cpu_quota_us": 100000,
+  "max_model_calls": 2,
+  "max_gate_calls": 4
+}
+```
+
+Grant `claux.worker`, run `ollo --db state.db worker-request AGENT_ID --spec spec.json`, inspect the resulting action and approve its exact hash, then run `ollo --db state.db worker-execute AGENT_ID ACTION_ID --spec spec.json`. The same spec must be supplied for execution. The worker is bounded and its provider calls and denied gate requests are journaled. A zero exit marks the **process** successful and includes `verified: false`; it does not verify task completion.
+
+This first path deliberately denies every Claux tool call and mounts the workspace read-only. It can perform a model-only turn, but cannot inspect or change the repository using tools. It is not ready for production or self-modification: it mounts the host `/usr` rather than a pinned image, uses a seccomp deny-list, buffers SSE responses, has no dollar budget or live streaming, and does not yet recover leaked cgroups automatically after a supervisor crash. Normal cancellation kills the group and leaves the action requiring reconciliation. `worker-execute` is an operator-driven process, not a persistent scheduler.

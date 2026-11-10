@@ -1,0 +1,268 @@
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use ollo::{
+    managed_worker::{self, LaunchSpec},
+    provider::ProviderConfig,
+    store::Store,
+};
+use serde_json::{json, Value};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+#[test]
+#[ignore = "requires Bubblewrap, socat, Claux, and a disposable delegated cgroup"]
+fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
+    let delegated = std::env::var("OLLO_TEST_CGROUP").unwrap();
+    let claux = PathBuf::from(std::env::var("OLLO_TEST_CLAUX").unwrap());
+    let gate = PathBuf::from(env!("CARGO_BIN_EXE_ollo-claux-gate"));
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        upstream.local_addr().unwrap()
+    );
+    let mut store = Store::open(&root.path().join("db")).unwrap();
+    let agent = store.create_agent("fixture", &workspace).unwrap();
+    store
+        .configure_provider(
+            &agent,
+            &ProviderConfig {
+                endpoint,
+                model: "fixture-model".into(),
+                credential_env: None,
+                max_output_tokens: 16384,
+                timeout_seconds: 10,
+            },
+            2,
+        )
+        .unwrap();
+    store.grant(&agent, "claux.worker").unwrap();
+    let spec = LaunchSpec {
+        claux_sha256: managed_worker::file_sha256(&claux).unwrap(),
+        claux_path: claux,
+        gate_sha256: managed_worker::file_sha256(&gate).unwrap(),
+        gate_path: gate,
+        cgroup_parent: delegated.into(),
+        prompt: "Write the file.".into(),
+        timeout_seconds: 30,
+        memory_bytes: 512 * 1024 * 1024,
+        max_processes: 32,
+        cpu_quota_us: 100_000,
+        max_model_calls: 2,
+        max_gate_calls: 1,
+    };
+    let parent = store
+        .propose(&agent, "claux.worker", serde_json::to_value(&spec).unwrap())
+        .unwrap();
+    let hash = store.actions(&agent).unwrap()[0]["action_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store
+        .decide(&agent, &parent, &hash, true, i64::MAX)
+        .unwrap();
+    let provider_thread = std::thread::spawn(move || {
+        let mut messages = Vec::new();
+        let start = Instant::now();
+        for n in 0..2 {
+            let mut stream = loop {
+                match upstream.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(25) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("mock provider accept: {e}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            assert!(len > 0 && len < 1024 * 1024);
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            messages.push(serde_json::from_slice::<Value>(&body).unwrap());
+            let chunk = if n == 0 {
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"Write","arguments":"{\"file_path\":\"/workspace/no-file\",\"content\":\"fixture\"}"}}]},"finish_reason":"tool_calls"}]})
+            } else {
+                json!({"choices":[{"index":0,"delta":{"content":"Finished."},"finish_reason":"stop"}]})
+            };
+            let payload = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",payload.len(),payload).unwrap();
+        }
+        messages
+    });
+
+    let mut worker = managed_worker::start(&mut store, &agent, &parent, &spec).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let result = loop {
+        match runtime.block_on(worker.poll(&mut store)) {
+            Ok(Some(result)) => break result,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            other => panic!("worker result: {other:?}"),
+        }
+    };
+    let messages = provider_thread.join().unwrap();
+    assert!(messages[1]["messages"]
+        .to_string()
+        .to_lowercase()
+        .contains("denied"));
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["verified"], false);
+    assert!(!workspace.join("no-file").exists());
+    assert_eq!(store.model_calls(&agent).unwrap().len(), 2);
+    assert_eq!(
+        store.claux_children(&agent, &parent).unwrap()[0]["tool"],
+        "Write"
+    );
+    assert_eq!(store.actions(&agent).unwrap()[0]["status"], "succeeded");
+
+    // A second approved worker is stopped before it can finish. It must not
+    // be reported as successful or silently replayed.
+    let second = store
+        .propose(&agent, "claux.worker", serde_json::to_value(&spec).unwrap())
+        .unwrap();
+    let hash = store
+        .actions(&agent)
+        .unwrap()
+        .into_iter()
+        .find(|a| a["id"] == second)
+        .unwrap()["action_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store
+        .decide(&agent, &second, &hash, true, i64::MAX)
+        .unwrap();
+    let mut interrupted = managed_worker::start(&mut store, &agent, &second, &spec).unwrap();
+    interrupted.cancel(&mut store).unwrap();
+    assert_eq!(store.inspect(&agent).unwrap().state, "needs_reconciliation");
+    assert_eq!(
+        store
+            .actions(&agent)
+            .unwrap()
+            .into_iter()
+            .find(|a| a["id"] == second)
+            .unwrap()["status"],
+        "outcome_unknown"
+    );
+}
+
+#[test]
+fn launcher_requires_exact_approved_action_before_any_sandbox_setup() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut store = Store::open(&root.path().join("db")).unwrap();
+    let agent = store.create_agent("fixture", &workspace).unwrap();
+    store
+        .configure_provider(
+            &agent,
+            &ProviderConfig {
+                endpoint: "http://127.0.0.1:1/v1/chat/completions".into(),
+                model: "fixture".into(),
+                credential_env: None,
+                max_output_tokens: 100,
+                timeout_seconds: 1,
+            },
+            1,
+        )
+        .unwrap();
+    store.grant(&agent, "claux.worker").unwrap();
+    let mut spec = LaunchSpec {
+        claux_path: "/missing-claux".into(),
+        claux_sha256: "0".repeat(64),
+        gate_path: "/missing-gate".into(),
+        gate_sha256: "0".repeat(64),
+        cgroup_parent: "/missing-cgroup".into(),
+        prompt: "original".into(),
+        timeout_seconds: 10,
+        memory_bytes: 64 * 1024 * 1024,
+        max_processes: 8,
+        cpu_quota_us: 50_000,
+        max_model_calls: 1,
+        max_gate_calls: 1,
+    };
+    let parent = store
+        .propose(&agent, "claux.worker", serde_json::to_value(&spec).unwrap())
+        .unwrap();
+    assert!(managed_worker::start(&mut store, &agent, &parent, &spec).is_err());
+    let hash = store.actions(&agent).unwrap()[0]["action_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store
+        .decide(&agent, &parent, &hash, true, i64::MAX)
+        .unwrap();
+    spec.prompt = "changed".into();
+    assert!(managed_worker::start(&mut store, &agent, &parent, &spec).is_err());
+    assert_eq!(store.actions(&agent).unwrap()[0]["status"], "approved");
+    assert_eq!(store.inspect(&agent).unwrap().state, "action_ready");
+}
+
+#[test]
+fn cli_can_propose_a_worker_without_launching_it() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let db = root.path().join("db");
+    let mut store = Store::open(&db).unwrap();
+    let agent = store.create_agent("fixture", &workspace).unwrap();
+    drop(store);
+    let spec = LaunchSpec {
+        claux_path: "/missing-claux".into(),
+        claux_sha256: "0".repeat(64),
+        gate_path: "/missing-gate".into(),
+        gate_sha256: "0".repeat(64),
+        cgroup_parent: "/missing-cgroup".into(),
+        prompt: "example".into(),
+        timeout_seconds: 10,
+        memory_bytes: 64 * 1024 * 1024,
+        max_processes: 8,
+        cpu_quota_us: 50_000,
+        max_model_calls: 1,
+        max_gate_calls: 1,
+    };
+    let path = root.path().join("spec.json");
+    std::fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ollo"))
+        .arg("--db")
+        .arg(&db)
+        .args(["worker-request", &agent, "--spec"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let store = Store::open(&db).unwrap();
+    assert_eq!(store.actions(&agent).unwrap()[0]["id"], result["action_id"]);
+    assert_eq!(
+        store.actions(&agent).unwrap()[0]["status"],
+        "approval_pending"
+    );
+}

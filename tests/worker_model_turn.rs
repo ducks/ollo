@@ -9,10 +9,7 @@ use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::TcpListener,
-    os::{
-        fd::AsRawFd,
-        unix::{net::UnixListener, process::CommandExt},
-    },
+    os::{fd::AsRawFd, unix::process::CommandExt},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -57,9 +54,8 @@ fn real_claux_model_turn_uses_scoped_mock_and_journaled_gate() {
         .unwrap();
     store.claim_action(&agent, &parent).unwrap();
     let mut gate = ManagedListener::bind(&agent, &parent, 1).unwrap();
-    let provider_path = root.path().join("provider.sock");
-    let provider = UnixListener::bind(&provider_path).unwrap();
-    provider.set_nonblocking(true).unwrap();
+    let mut provider =
+        ollo::provider_bridge::ManagedListener::bind(&agent, &parent, "claux.worker", 2).unwrap();
     let provider_thread = std::thread::spawn(move || {
         let mut messages = Vec::new();
         let start = Instant::now();
@@ -187,7 +183,7 @@ finally:
     ])
     .arg(gate.path())
     .args(["/run/ollo/gate.sock", "--ro-bind"])
-    .arg(&provider_path)
+    .arg(provider.path())
     .args(["/run/ollo/provider.sock", "--ro-bind"])
     .arg(&claux)
     .args(["/run/ollo/claux", "--ro-bind"])
@@ -232,29 +228,8 @@ finally:
                 Err(e) => panic!("gate failed: {e}"),
             }
         }
-        match provider.accept() {
-            Ok((stream, _)) => {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let reader = stream.try_clone().unwrap();
-                runtime
-                    .block_on(ollo::provider_bridge::serve_one(
-                        &mut store,
-                        &agent,
-                        &parent,
-                        "claux.worker",
-                        reader,
-                        stream,
-                    ))
-                    .unwrap();
-                calls += 1;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => panic!("provider bridge accept failed: {e}"),
+        if calls < 2 && runtime.block_on(provider.serve_ready(&mut store)).unwrap() {
+            calls += 1;
         }
         if start.elapsed() >= Duration::from_secs(25) || child.try_wait().unwrap().is_some() {
             let _ = child.kill();
