@@ -43,6 +43,8 @@ fn supervisor_kill_stops_worker_and_requires_reconciliation() {
     let db = root.path().join("db");
     let ready = root.path().join("ready");
     let spec_path = root.path().join("spec.json");
+    let scratch = root.path().join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
     let claux = PathBuf::from(std::env::var("OLLO_TEST_CLAUX").unwrap());
     let gate = PathBuf::from(env!("CARGO_BIN_EXE_ollo-claux-gate"));
     let spec = LaunchSpec {
@@ -94,6 +96,7 @@ fn supervisor_kill_stops_worker_and_requires_reconciliation() {
         .env("OLLO_WORKER_CRASH_ACTION", &action)
         .env("OLLO_WORKER_CRASH_SPEC", &spec_path)
         .env("OLLO_WORKER_CRASH_READY", &ready)
+        .env("TMPDIR", &scratch)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -204,6 +207,18 @@ fn supervisor_kill_stops_worker_and_requires_reconciliation() {
     assert_eq!(event["data"]["path"], cg.to_str().unwrap());
     assert_eq!(event["data"]["device"], cg_metadata.dev().to_string());
     assert_eq!(event["data"]["inode"], cg_metadata.ino().to_string());
+    let plan_seq = event["data"]["plan_seq"].as_i64().unwrap();
+    assert!(store
+        .events(&agent)
+        .unwrap()
+        .iter()
+        .any(|entry| entry["kind"] == "worker_cgroup_planned" && entry["seq"] == plan_seq));
+    assert!(store
+        .events(&agent)
+        .unwrap()
+        .iter()
+        .any(|entry| entry["kind"] == "worker_cgroup_plan_resolved"
+            && entry["data"]["plan_seq"] == plan_seq));
     assert!(managed_worker::start(&mut store, &agent, &action, &spec).is_err());
     assert!(store
         .events(&agent)

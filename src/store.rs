@@ -967,6 +967,11 @@ impl Store {
 
     /// Abandon an unstarted proposal so a changed policy can be applied afresh.
     pub fn abandon(&mut self, agent: &str, action: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        ensure!(
+            crate::worker_cgroup::recover_planned(self, Some((agent, action)))? == 0,
+            "worker cgroup intent requires operator attention"
+        );
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1074,7 +1079,10 @@ impl Store {
         }
         tx.commit()?;
         #[cfg(target_os = "linux")]
-        crate::worker_cgroup::recover_recorded(self, None)?;
+        {
+            crate::worker_cgroup::recover_recorded(self, None)?;
+            crate::worker_cgroup::recover_planned(self, None)?;
+        }
         Ok(pending.len() + calls.len())
     }
 
@@ -1097,6 +1105,11 @@ impl Store {
         ensure!(
             crate::worker_cgroup::recover_recorded(self, Some((agent, action)))? == 0,
             "worker cgroup cleanup requires operator attention"
+        );
+        #[cfg(target_os = "linux")]
+        ensure!(
+            crate::worker_cgroup::recover_planned(self, Some((agent, action)))? == 0,
+            "worker cgroup intent requires operator attention"
         );
         let tx = self
             .conn
