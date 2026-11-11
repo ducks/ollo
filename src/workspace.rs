@@ -47,6 +47,21 @@ pub struct WriteResult {
     pub sha256: String,
 }
 
+/// A point-in-time observation, not proof that a write occurred or remained unchanged.
+#[derive(Debug, Serialize)]
+pub struct WriteObservation {
+    pub exists: bool,
+    pub matches_requested_content: Option<bool>,
+    pub links: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WriteInspection {
+    pub destination: WriteObservation,
+    pub staging: WriteObservation,
+    pub same_file: bool,
+}
+
 fn validate_path(path: &str) -> Result<()> {
     ensure!(
         !path.is_empty() && path.len() <= 4096,
@@ -82,6 +97,83 @@ pub(crate) fn validate_tool_request(tool: &str, args: &serde_json::Value) -> Res
 }
 
 impl Store {
+    /// Inspect an uncertain write without changing the journal or filesystem.
+    #[cfg(unix)]
+    pub fn inspect_workspace_write(&self, agent: &str, action: &str) -> Result<WriteInspection> {
+        use cap_std::ambient_authority;
+        use cap_std::fs::{Dir, MetadataExt, OpenOptions, OpenOptionsExt};
+        let (tool, args, status, workspace, device, inode): (String, String, String, String, Option<String>, Option<String>) = self.conn.query_row(
+            "SELECT a.tool,a.args,a.status,g.workspace,g.workspace_device,g.workspace_inode FROM actions a JOIN agents g ON g.id=a.agent_id WHERE a.id=?1 AND a.agent_id=?2", params![action, agent],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        ).context("action not found")?;
+        ensure!(
+            tool == WRITE_NEW_TOOL && status == "outcome_unknown",
+            "action is not an uncertain workspace write"
+        );
+        let input: WriteArgs = serde_json::from_str(&args)?;
+        validate_path(&input.path)?;
+        ensure!(
+            input.content.len() <= MAX_WRITE_BYTES,
+            "invalid workspace write size"
+        );
+        let dir = Dir::open_ambient_dir(&workspace, ambient_authority())?;
+        let root = dir.dir_metadata()?;
+        ensure!(
+            Some(root.dev().to_string()) == device && Some(root.ino().to_string()) == inode,
+            "workspace identity changed or not pinned"
+        );
+        ensure!(
+            !self.db_path.starts_with(Path::new(&workspace)),
+            "workspace cannot contain the Ollo database"
+        );
+        let observe = |path: &str| -> Result<(WriteObservation, Option<(u64, u64)>)> {
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+            let file = match dir.open_with(path, &options) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok((
+                        WriteObservation {
+                            exists: false,
+                            matches_requested_content: None,
+                            links: None,
+                        },
+                        None,
+                    ))
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let meta = file.metadata()?;
+            ensure!(meta.is_file(), "observed path is not a regular file");
+            let mut contents = Vec::new();
+            file.take((MAX_WRITE_BYTES + 1) as u64)
+                .read_to_end(&mut contents)?;
+            Ok((
+                WriteObservation {
+                    exists: true,
+                    matches_requested_content: Some(contents == input.content.as_bytes()),
+                    links: Some(meta.nlink()),
+                },
+                Some((meta.dev(), meta.ino())),
+            ))
+        };
+        let (destination, target_id) = observe(&input.path)?;
+        let staging_path = format!(".ollo-write-{action}");
+        validate_path(&staging_path)?;
+        let (staging, staging_id) = observe(&staging_path)?;
+        Ok(WriteInspection {
+            destination,
+            staging,
+            same_file: target_id.is_some() && target_id == staging_id,
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub fn inspect_workspace_write(&self, _agent: &str, _action: &str) -> Result<WriteInspection> {
+        anyhow::bail!("workspace tools are unavailable on this platform")
+    }
     /// Bind the current workspace identity for a pre-v6 agent. This is an
     /// explicit operator action and changes the policy revision.
     #[cfg(unix)]

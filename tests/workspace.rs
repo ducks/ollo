@@ -303,3 +303,44 @@ fn interrupted_workspace_write_is_not_replayed_after_restart() {
         .unwrap();
     assert!(store.execute_workspace_write_new(&agent, &action).is_err());
 }
+
+#[test]
+fn inspection_reports_uncertain_write_without_resolving_it() {
+    use ollo::workspace::WRITE_NEW_TOOL;
+    let (root, mut store, agent) = setup();
+    let work = root.path().join("work");
+    store.grant(&agent, WRITE_NEW_TOOL).unwrap();
+    let action = store
+        .request_workspace_write_new(&agent, "result", "expected")
+        .unwrap();
+    assert!(store.inspect_workspace_write(&agent, &action).is_err());
+    approve(&mut store, &agent, &action);
+    store.claim_action(&agent, &action).unwrap();
+    fs::write(work.join("result"), "expected").unwrap();
+    fs::hard_link(
+        work.join("result"),
+        work.join(format!(".ollo-write-{action}")),
+    )
+    .unwrap();
+    drop(store);
+    let store = Store::open(&root.path().join("state.db")).unwrap();
+    let observation = store.inspect_workspace_write(&agent, &action).unwrap();
+    assert!(observation.same_file);
+    assert_eq!(
+        observation.destination.matches_requested_content,
+        Some(true)
+    );
+    assert_eq!(observation.staging.links, Some(2));
+    assert_eq!(store.inspect(&agent).unwrap().state, "needs_reconciliation");
+    fs::remove_file(work.join("result")).unwrap();
+    fs::write(work.join("result"), "different").unwrap();
+    let observation = store.inspect_workspace_write(&agent, &action).unwrap();
+    assert!(!observation.same_file);
+    assert_eq!(
+        observation.destination.matches_requested_content,
+        Some(false)
+    );
+    fs::remove_file(work.join("result")).unwrap();
+    symlink(root.path().join("state.db"), work.join("result")).unwrap();
+    assert!(store.inspect_workspace_write(&agent, &action).is_err());
+}
