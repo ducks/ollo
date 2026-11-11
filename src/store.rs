@@ -71,6 +71,15 @@ impl ApprovalClient {
     pub fn inspect(&self, agent: &str) -> Result<Agent> {
         self.inner.inspect(agent)
     }
+    pub fn list(&self) -> Result<Vec<Agent>> {
+        self.inner.list()
+    }
+    pub fn events(&self, agent: &str) -> Result<Vec<Value>> {
+        self.inner.events(agent)
+    }
+    pub fn model_calls(&self, agent: &str) -> Result<Vec<Value>> {
+        self.inner.model_calls(agent)
+    }
     pub fn actions(&self, agent: &str) -> Result<Vec<Value>> {
         self.inner.actions(agent)
     }
