@@ -9,6 +9,7 @@ import threading
 import time
 
 requests = []
+serve = os.environ.get('OLLO_TEST_SERVE') == '1'
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_args):
@@ -55,6 +56,8 @@ def main():
                     raise RuntimeError(f'CLI failed: {result.stderr}')
                 return json.loads(result.stdout)
             def start():
+                if serve:
+                    return subprocess.Popen([str(binary), '--db', str(db), 'serve', '--agent', agent, '--idle-timeout-seconds', '3'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 return subprocess.Popen([str(binary), '--db', str(db), 'supervise', agent, '--wait', '--idle-timeout-seconds', '20'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             def pending():
                 deadline = time.monotonic() + 15
@@ -88,7 +91,10 @@ def main():
                 raise RuntimeError(f'supervisor failed: {err}')
             process = None
             result = json.loads(out)
-            assert result['reason'] == 'review_required', result
+            if serve:
+                assert result['reason'] == 'idle_timeout' and result['agents'][0]['reason'] == 'review_required', result
+            else:
+                assert result['reason'] == 'review_required', result
             assert (work / 'report.txt').read_text() == 'Alpha: developers, low. Beta: operators, medium. Gamma: enterprises, high.'
             assert len(requests) == 3
             events = cli('logs', agent)

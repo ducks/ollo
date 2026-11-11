@@ -104,6 +104,78 @@ fn approve(store: &mut Store, agent: &str, action: &str) {
 }
 
 #[tokio::test]
+async fn service_resumes_only_selected_agents_after_restart() {
+    let (root, mut store, agent) = setup(5);
+    let other_ws = root.path().join("other");
+    std::fs::create_dir(&other_ws).unwrap();
+    let other = store.create_agent("Other objective", &other_ws).unwrap();
+    let mut model = Script::new(vec![tool(
+        "workspace_read",
+        json!({"path":"products.txt"}),
+        "r",
+    )]);
+    let report = ollo::service::run(
+        &mut store,
+        std::slice::from_ref(&agent),
+        &mut model,
+        8,
+        Duration::from_millis(20),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.reason, "idle_timeout");
+    assert_eq!(report.steps, 1);
+    assert_eq!(store.inspect(&other).unwrap().state, "created");
+    let action = store.actions(&agent).unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drop(store);
+    let mut store = Store::open(&root.path().join("db")).unwrap();
+    approve(&mut store, &agent, &action);
+    let mut model = Script::new(vec![final_reply()]);
+    let report = ollo::service::run(
+        &mut store,
+        std::slice::from_ref(&agent),
+        &mut model,
+        8,
+        Duration::from_millis(20),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.steps, 2);
+    assert_eq!(store.inspect(&agent).unwrap().state, "awaiting_review");
+    assert_eq!(store.inspect(&other).unwrap().state, "created");
+    assert_eq!(store.actions(&agent).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn service_validates_all_agents_before_dispatch() {
+    let (_root, mut store, agent) = setup(5);
+    let mut model = Script::new(vec![final_reply()]);
+    assert!(ollo::service::run(
+        &mut store,
+        &[agent.clone(), "missing".into()],
+        &mut model,
+        8,
+        Duration::from_millis(20)
+    )
+    .await
+    .is_err());
+    assert!(ollo::service::run(
+        &mut store,
+        &[agent.clone(), agent.clone()],
+        &mut model,
+        8,
+        Duration::from_millis(20)
+    )
+    .await
+    .is_err());
+    assert!(model.seen.is_empty());
+    assert_eq!(store.inspect(&agent).unwrap().state, "created");
+}
+
+#[tokio::test]
 async fn drives_approved_actions_and_preserves_review_boundary() {
     let (root, mut store, agent) = setup(5);
     let mut model = Script::new(vec![

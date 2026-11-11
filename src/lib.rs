@@ -10,6 +10,7 @@ pub mod managed_worker;
 pub mod provider;
 pub mod provider_bridge;
 pub mod schedule;
+pub mod service;
 pub mod store;
 pub mod supervisor;
 #[cfg(target_os = "linux")]

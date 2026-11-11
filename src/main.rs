@@ -53,6 +53,17 @@ enum Command {
         #[arg(long, default_value_t = 300)]
         idle_timeout_seconds: u64,
     },
+    /// Serve explicitly selected agents, using existing approval and recovery rules.
+    Serve {
+        #[arg(long = "agent", required = true)]
+        agents: Vec<String>,
+        /// Maximum model calls and action attempts during this process invocation.
+        #[arg(long, default_value_t = 256)]
+        max_steps: u32,
+        /// Exit after this many seconds without a model call or action attempt.
+        #[arg(long, default_value_t = 300)]
+        idle_timeout_seconds: u64,
+    },
     /// Propose an isolated Claux worker; a grant and exact approval are required.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     WorkerRequest {
@@ -344,6 +355,20 @@ async fn main() -> Result<()> {
                 .await?,
             )?
         }
+        Command::Serve {
+            agents,
+            max_steps,
+            idle_timeout_seconds,
+        } => serde_json::to_value(
+            ollo::service::run(
+                &mut store,
+                &agents,
+                &mut ollo::supervisor::LiveModel,
+                max_steps,
+                std::time::Duration::from_secs(idle_timeout_seconds),
+            )
+            .await?,
+        )?,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         Command::WorkerRequest { agent, spec } => {
             let spec = load_worker_spec(&spec)?;
