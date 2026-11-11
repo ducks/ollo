@@ -109,6 +109,11 @@ enum Command {
         agent: String,
         action: String,
     },
+    /// Inspect an uncertain workspace write without changing it or reconciling it.
+    WorkspaceWriteInspect {
+        agent: String,
+        action: String,
+    },
     /// Request a local deterministic text report.
     CapabilityRequest {
         agent: String,
@@ -408,6 +413,9 @@ async fn main() -> Result<()> {
         }
         Command::WorkspaceWriteNewExecute { agent, action } => {
             serde_json::to_value(store.execute_workspace_write_new(&agent, &action)?)?
+        }
+        Command::WorkspaceWriteInspect { agent, action } => {
+            serde_json::to_value(store.inspect_workspace_write(&agent, &action)?)?
         }
         Command::CapabilityList => json!(Registry::default().list()),
         Command::CapabilityRequest {

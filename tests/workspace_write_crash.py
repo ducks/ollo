@@ -94,6 +94,11 @@ def main():
         assert result['agents'][0]['reason'] == 'reconciliation_required', result
         assert cli('inspect', agent)['state'] == 'needs_reconciliation'
         assert cli('actions', agent)[0]['status'] == 'outcome_unknown'
+        observation = cli('workspace-write-inspect', agent, action)
+        assert observation['same_file'], observation
+        assert observation['destination']['matches_requested_content'], observation
+        assert observation['staging']['matches_requested_content'], observation
+        assert observation['destination']['links'] == 2, observation
         assert (workspace / 'report.txt').read_text() == 'durable report\n'
         cli('reconcile', agent, action, '--resolution', 'applied', '--evidence', 'Verified report.txt content on disk.')
         assert cli('actions', agent)[0]['status'] == 'succeeded'
