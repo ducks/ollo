@@ -42,6 +42,17 @@ enum Command {
     Advance {
         agent: String,
     },
+    /// Run bounded agent turns and approved actions until a stopping condition.
+    Supervise {
+        agent: String,
+        #[arg(long, default_value_t = 32)]
+        max_steps: u32,
+        /// Wait for approvals, timers, and explicitly signaled events.
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 300)]
+        idle_timeout_seconds: u64,
+    },
     /// Propose an isolated Claux worker; a grant and exact approval are required.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     WorkerRequest {
@@ -213,6 +224,14 @@ enum ApprovalCommand {
     Actions {
         agent: String,
     },
+    /// Deliver an event while the supervisor owns the database.
+    Signal {
+        agent: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        payload: String,
+    },
     /// Inspect recorded Claux child denials while the supervisor owns the database.
     ClauxChildren {
         agent: String,
@@ -258,6 +277,18 @@ async fn main() -> Result<()> {
         let result = match command {
             ApprovalCommand::Inspect { agent } => serde_json::to_value(client.inspect(agent)?)?,
             ApprovalCommand::Actions { agent } => json!(client.actions(agent)?),
+            ApprovalCommand::Signal {
+                agent,
+                key,
+                payload,
+            } => {
+                client.signal(
+                    agent,
+                    key,
+                    serde_json::from_str(payload).context("--payload must be JSON")?,
+                )?;
+                json!({"status":"signaled"})
+            }
             ApprovalCommand::ClauxChildren { agent, parent } => {
                 json!(client.claux_children(agent, parent)?)
             }
@@ -292,6 +323,27 @@ async fn main() -> Result<()> {
         } => json!({"id":store.create_agent(&objective,&workspace)?}),
         Command::List => serde_json::to_value(store.list()?)?,
         Command::Advance { agent } => ollo::agent::advance(&mut store, &agent).await?,
+        Command::Supervise {
+            agent,
+            max_steps,
+            wait,
+            idle_timeout_seconds,
+        } => {
+            let options = ollo::supervisor::Options {
+                max_steps,
+                wait,
+                max_idle: std::time::Duration::from_secs(idle_timeout_seconds),
+            };
+            serde_json::to_value(
+                ollo::supervisor::run(
+                    &mut store,
+                    &agent,
+                    &mut ollo::supervisor::LiveModel,
+                    options,
+                )
+                .await?,
+            )?
+        }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         Command::WorkerRequest { agent, spec } => {
             let spec = load_worker_spec(&spec)?;
