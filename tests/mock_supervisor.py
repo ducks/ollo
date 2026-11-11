@@ -88,19 +88,31 @@ def main():
             second = pending()
             assert second['id'] != first['id']
             approve(second)
+            if serve:
+                deadline = time.monotonic() + 15
+                while cli('observe', 'inspect', agent)['state'] != 'awaiting_review':
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError('service did not reach review')
+                    time.sleep(0.05)
+                assert (work / 'report.txt').read_text() == 'Alpha: developers, low. Beta: operators, medium. Gamma: enterprises, high.'
+                final_call = cli('observe', 'calls', agent)[-1]['id']
+                cli('approval', 'complete', agent, '--call', final_call, '--evidence', 'Verified fixture report on disk.')
+                assert cli('observe', 'inspect', agent)['state'] == 'completed'
             out, err = process.communicate(timeout=20)
             if process.returncode:
                 raise RuntimeError(f'supervisor failed: {err}')
             process = None
             result = json.loads(out)
             if serve:
-                assert result['reason'] == 'idle_timeout' and result['agents'][0]['reason'] == 'review_required', result
+                assert result['reason'] == 'idle_timeout' and result['agents'][0]['state'] == 'completed', result
             else:
                 assert result['reason'] == 'review_required', result
             assert (work / 'report.txt').read_text() == 'Alpha: developers, low. Beta: operators, medium. Gamma: enterprises, high.'
             assert len(requests) == 3
             events = cli('logs', agent)
             assert sum(e['kind'] == 'action_finished' for e in events) == 2
+            if serve:
+                assert sum(e['kind'] == 'completion_accepted' for e in events) == 1
             assert len(cli('calls', agent)) == 3
             print('PASS: supervisor restarted after a kill, honored both approvals, and produced the verified fixture report.')
     finally:

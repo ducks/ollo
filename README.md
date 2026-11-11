@@ -40,6 +40,8 @@ To run the bounded loop, use `ollo --db state.db supervise AGENT_ID --max-steps 
 
 While a supervisor owns the database, `ollo --db state.db observe list` and `observe inspect|actions|logs|calls AGENT_ID` provide read-only views without triggering recovery. Calls and logs can contain sensitive prompts, responses, and tool data; the output is not redacted. Each command is a separate snapshot, so results can change between commands.
 
+When an agent reaches `awaiting_review` after a nonempty, normally finished model response, inspect the result and its artifacts. An operator can then use `ollo --db state.db approval complete AGENT_ID --call CALL_ID --evidence 'what was checked'` to accept that exact latest response and mark the agent `completed`, even while the service is running. The evidence is an operator statement, not an automated verifier. Rejected, truncated, empty, or tool-requesting responses cannot be accepted this way. Sending review feedback and resuming work is not yet implemented.
+
 For concurrent operator approval, use `ollo --db state.db approval actions AGENT_ID`, followed by `approval allow AGENT_ID ACTION_ID --action-hash HASH --expires-at UNIX_TIME` or `approval deny AGENT_ID ACTION_ID --action-hash HASH`. This client cannot claim actions or run recovery; it does not create or migrate a database. Access is controlled by local operating-system permissions. Do not use the SQLite WAL database on a network filesystem.
 
 Implementation tasks live on the ARF branch in `.arf/specs/`. Run `arf spec list` and `arf spec show roadmap` to inspect them. Specifications describe intended behavior; they do not imply a feature is implemented.

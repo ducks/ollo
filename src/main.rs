@@ -239,6 +239,14 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum ApprovalCommand {
+    /// Accept the latest completed agent response after reviewing its evidence.
+    Complete {
+        agent: String,
+        #[arg(long)]
+        call: String,
+        #[arg(long)]
+        evidence: String,
+    },
     Inspect {
         agent: String,
     },
@@ -326,6 +334,14 @@ async fn main() -> Result<()> {
     if let Command::Approval { command } = &cli.command {
         let mut client = ApprovalClient::open(&cli.db)?;
         let result = match command {
+            ApprovalCommand::Complete {
+                agent,
+                call,
+                evidence,
+            } => {
+                client.accept_completion(agent, call, evidence)?;
+                json!({"status":"completed", "call_id":call})
+            }
             ApprovalCommand::Inspect { agent } => serde_json::to_value(client.inspect(agent)?)?,
             ApprovalCommand::Actions { agent } => json!(client.actions(agent)?),
             ApprovalCommand::Signal {

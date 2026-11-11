@@ -98,6 +98,11 @@ impl ApprovalClient {
     pub fn signal(&mut self, agent: &str, key: &str, payload: Value) -> Result<()> {
         self.inner.signal(agent, key, payload)
     }
+
+    /// Accept an exact final model response while the supervisor owns the database.
+    pub fn accept_completion(&mut self, agent: &str, call: &str, evidence: &str) -> Result<()> {
+        self.inner.accept_completion(agent, call, evidence)
+    }
 }
 
 impl Drop for Store {
@@ -831,7 +836,13 @@ impl Store {
             event(
                 &tx,
                 agent,
-                if reply.tool_calls.is_empty() {
+                if reply.tool_calls.is_empty()
+                    && reply.finish_reason.as_deref() == Some("stop")
+                    && reply
+                        .content
+                        .as_deref()
+                        .is_some_and(|content| !content.trim().is_empty())
+                {
                     "model_reported_complete"
                 } else {
                     "model_decision_rejected"
@@ -841,6 +852,49 @@ impl Store {
         }
         tx.commit()?;
         Ok(action_id)
+    }
+
+    /// A human accepts the exact final response, not an arbitrary review state.
+    pub fn accept_completion(&mut self, agent: &str, call: &str, evidence: &str) -> Result<()> {
+        ensure!(
+            !evidence.trim().is_empty() && evidence.len() <= 4096,
+            "review evidence required (1-4096 bytes)"
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let latest: Option<(String, String)> = tx.query_row(
+            "SELECT id,response FROM model_calls WHERE agent_id=?1 AND kind='agent' AND status='completed' ORDER BY rowid DESC LIMIT 1",
+            [agent], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let (latest_id, response) = latest.context("no completed agent call")?;
+        ensure!(
+            latest_id == call,
+            "call is not the latest completed agent decision"
+        );
+        let reply: ModelReply = serde_json::from_str(&response)?;
+        ensure!(
+            reply.tool_calls.is_empty()
+                && reply.finish_reason.as_deref() == Some("stop")
+                && reply
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| !content.trim().is_empty()),
+            "decision is not a completed model response"
+        );
+        let accepted = tx.execute(
+            "UPDATE agents SET state='completed' WHERE id=?1 AND state='awaiting_review'",
+            [agent],
+        )?;
+        ensure!(accepted == 1, "agent is not awaiting review");
+        event(
+            &tx,
+            agent,
+            "completion_accepted",
+            json!({"call_id":call,"evidence":evidence}),
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn mark_model_call_uncertain(&mut self, agent: &str, call: &str) -> Result<()> {
