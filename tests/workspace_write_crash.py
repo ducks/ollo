@@ -3,6 +3,7 @@
 Requires ptrace of a child process (some container policies prohibit it).
 """
 import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -31,7 +32,7 @@ def trace(request, pid, address=0, data=0):
         raise OSError(errno, os.strerror(errno))
     return result
 
-def main():
+def run_crash(after_link):
     binary = str(Path(os.environ.get('OLLO_BIN', 'target/debug/ollo')).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix='ollo-real-write-crash-') as tmp:
         root = Path(tmp)
@@ -75,12 +76,15 @@ def main():
                 if sig == signal.SIGTRAP | 0x80:
                     regs = Registers()
                     trace(PTRACE_GETREGS, pid, 0, ctypes.addressof(regs))
-                    # A successful link/linkat return is zero. At syscall entry,
-                    # rax is -ENOSYS, so this only matches the exit stop.
-                    if regs.orig_rax in (86, 265) and regs.rax == 0 and (workspace / 'report.txt').exists():
-                        break
+                    if regs.orig_rax in (86, 265):
+                        # At syscall entry rax is -ENOSYS. A successful exit is zero.
+                        if after_link and regs.rax == 0 and (workspace / 'report.txt').exists():
+                            break
+                        if not after_link and regs.rax == ctypes.c_ulonglong(-errno.ENOSYS).value and (workspace / f'.ollo-write-{action}').exists():
+                            break
                 trace(PTRACE_SYSCALL, pid, 0, 0 if sig in (signal.SIGTRAP, signal.SIGSTOP, signal.SIGTRAP | 0x80) else sig)
-            assert (workspace / 'report.txt').read_text() == 'durable report\n'
+            assert (workspace / f'.ollo-write-{action}').read_text() == 'durable report\n'
+            assert (workspace / 'report.txt').exists() == after_link
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
             reaped = True
@@ -95,18 +99,34 @@ def main():
         assert cli('inspect', agent)['state'] == 'needs_reconciliation'
         assert cli('actions', agent)[0]['status'] == 'outcome_unknown'
         observation = cli('workspace-write-inspect', agent, action)
-        assert observation['same_file'], observation
-        assert observation['destination']['matches_requested_content'], observation
         assert observation['staging']['matches_requested_content'], observation
-        assert observation['destination']['links'] == 2, observation
-        assert (workspace / 'report.txt').read_text() == 'durable report\n'
-        cli('reconcile', agent, action, '--resolution', 'applied', '--evidence', 'Verified report.txt content on disk.')
-        assert cli('actions', agent)[0]['status'] == 'succeeded'
+        if after_link:
+            assert observation['same_file'], observation
+            assert observation['destination']['matches_requested_content'], observation
+            assert observation['destination']['links'] == 2, observation
+            assert (workspace / 'report.txt').read_text() == 'durable report\n'
+            cli('reconcile', agent, action, '--resolution', 'applied', '--evidence', 'Verified report.txt content on disk.')
+            assert cli('actions', agent)[0]['status'] == 'succeeded'
+        else:
+            assert not observation['same_file'], observation
+            assert not observation['destination']['exists'], observation
+            assert observation['staging']['links'] == 1, observation
+            cli('reconcile', agent, action, '--resolution', 'not_applied', '--evidence', 'Verified destination absent in quiescent workspace.')
+            assert cli('actions', agent)[0]['status'] == 'not_applied'
         result = cli('serve', '--agent', agent, '--idle-timeout-seconds', '1')
         assert result['agents'][0]['reason'] == 'provider_unconfigured', result
         assert sum(event['kind'] == 'action_started' for event in cli('logs', agent)) == 1
-        assert (workspace / 'report.txt').read_text() == 'durable report\n'
-        print('PASS: killed real service after workspace link; recovery blocked replay until verified reconciliation.')
+        assert (workspace / 'report.txt').exists() == after_link
+        if not after_link:
+            # A new proposal and approval can perform the confirmed-unapplied work.
+            retry = cli('workspace-write-new-request', agent, '--path', 'report.txt', '--content', 'durable report\n')['action_id']
+            retry_record = next(item for item in cli('actions', agent) if item['id'] == retry)
+            cli('approve', agent, retry, '--action-hash', retry_record['action_hash'], '--expires-at', '4102444800')
+            cli('workspace-write-new-execute', agent, retry)
+            assert (workspace / 'report.txt').read_text() == 'durable report\n'
+            assert sum(event['kind'] == 'action_started' for event in cli('logs', agent)) == 2
+        print(f'PASS: killed real service {"after" if after_link else "before"} workspace link; recovery blocked replay until reconciliation.')
 
 if __name__ == '__main__':
-    main()
+    run_crash(after_link=False)
+    run_crash(after_link=True)
