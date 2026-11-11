@@ -19,3 +19,10 @@ For model requests, record intent before dispatch and response before processing
 ## Fault tests
 
 Kill the actual supervisor process at each journal boundary: before dispatch, after dispatch before outcome, after outcome commit and before next step. Verify no repeat of committed actions; uncertain effects block without a safe reconciliation path. Also exercise cancellation, crash during database writes, concurrent approvals/claims, policy changes, stale timers, disk-full failures, and database migration/backup restoration. A mock target that durably records an idempotency key before crashing the caller demonstrates both duplicate suppression and the unknown-outcome path.
+
+
+## Bounded supervisor loop
+
+The operator-started `supervise` loop advances a ready agent with the configured provider and executes supported workspace actions only after their existing exact approval and capability checks pass. It stops for review, approval, an unresolved outcome, an unsupported action, a model-call budget, or the configured step limit. Optional wait mode sleeps while waiting for approval, a due timer, or a named event without issuing model calls. The concurrent approval client can deliver an event or approval while the supervisor holds the database lock.
+
+Timer and named-event data enter the next agent context as explicitly labeled untrusted user data. Events remain eligible for delivery if a model call is interrupted; they are not appended again after a completed agent turn. Process restart does not automatically start the loop: an operator must invoke it again. With an explicit `agent.schedule` capability grant, the model may schedule a timer from one second to seven days or wait for a named event. The model decision, scheduling action, wakeup, and authorization event commit in one transaction; scheduling does not require an individual approval because the capability grants this bounded class of local waits. Approval of workspace actions remains distinct from a capability grant.

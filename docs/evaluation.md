@@ -17,3 +17,10 @@ Add a deterministic, isolated suite with a bounded fixture and independent verif
 The present suite has one built-in scripted provider and does not implement a general benchmark runner, repeated trials, statistical summaries, live model selection, cost budgets, or Replaybook integration. A future model comparison should hold instructions, workspace fixture, tool permissions, approvals, provider configuration and verifier constant, run multiple fresh trials, and report task completion, verifier evidence, regressions, tool calls, token usage, elapsed time, and provider-reported cost where available. Simulated and actual process crashes must be labeled separately. Full traces can contain private content; publication must explicitly select and review artifacts. Replaybook integration should consume stable exported records rather than become a runtime dependency.
 
 A future self-hosting suite can use Claux as a coding worker, subject to the isolation and durable recovery constraints in [claux-integration.md](claux-integration.md). No Claux worker is implemented yet.
+
+
+## Bounded supervisor evaluation
+
+`tests/supervisor.rs` uses a deterministic in-process model to exercise the supervisor's approval stops, approved action execution, model budget and step limits, waiting without extra model calls, agent-scheduled timers and events under an explicit capability, event delivery, timer isolation, and uncertain outcomes. One test kills a separate supervisor process while an approval is pending, reopens the database, resumes with the required approvals, and independently checks the report file and action count. Existing `tests/durability.rs` separately tests interruption after a simulated effect.
+
+For a real CLI and HTTP-adapter check, build `ollo` and run `OLLO_BIN=/absolute/path/to/ollo python3 tests/mock_supervisor.py`. This opt-in test binds a loopback mock provider, kills and restarts the CLI supervisor, grants the two exact approvals, and checks the resulting file. It uses scripted responses, not a paid model or a measure of model quality.

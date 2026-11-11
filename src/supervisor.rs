@@ -1,0 +1,257 @@
+//! Bounded, operator-controlled autonomous turns over the existing journal.
+use crate::{
+    agent,
+    provider::{self, ModelReply, ProviderConfig},
+    store::Store,
+    workspace::{READ_TOOL, WRITE_NEW_TOOL},
+};
+use anyhow::{ensure, Result};
+use serde::Serialize;
+use serde_json::Value;
+use std::{
+    future::Future,
+    pin::Pin,
+    time::{Duration, Instant},
+};
+
+pub trait ModelDriver {
+    fn complete<'a>(
+        &'a mut self,
+        config: &'a ProviderConfig,
+        messages: &'a [Value],
+        tools: &'a [Value],
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply>> + 'a>>;
+}
+pub struct LiveModel;
+impl ModelDriver for LiveModel {
+    fn complete<'a>(
+        &'a mut self,
+        config: &'a ProviderConfig,
+        messages: &'a [Value],
+        tools: &'a [Value],
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply>> + 'a>> {
+        Box::pin(provider::complete(config, messages, tools))
+    }
+}
+#[derive(Clone, Copy)]
+pub struct Options {
+    pub max_steps: u32,
+    pub wait: bool,
+    pub max_idle: Duration,
+}
+#[derive(Debug, Serialize)]
+pub struct RunReport {
+    pub agent: String,
+    pub state: String,
+    pub reason: &'static str,
+    pub steps: u32,
+    pub action_id: Option<String>,
+}
+fn report(
+    agent: &str,
+    state: String,
+    reason: &'static str,
+    steps: u32,
+    action_id: Option<String>,
+) -> RunReport {
+    RunReport {
+        agent: agent.into(),
+        state,
+        reason,
+        steps,
+        action_id,
+    }
+}
+
+/// Run until review, approval, waiting, uncertainty, budget, or step limits.
+/// `wait` waits only for persisted approvals/timers/events, never by asking the
+/// model to poll. Callers must retain supervisor ownership while this runs.
+pub async fn run<M: ModelDriver>(
+    store: &mut Store,
+    agent_id: &str,
+    model: &mut M,
+    options: Options,
+) -> Result<RunReport> {
+    ensure!(
+        (1..=10000).contains(&options.max_steps),
+        "max_steps must be 1..=10000"
+    );
+    ensure!(
+        options.max_idle > Duration::ZERO && options.max_idle <= Duration::from_secs(86400),
+        "max_idle must be 1ms..=24h"
+    );
+    let mut steps = 0;
+    let mut waiting: Option<(String, Instant)> = None;
+    loop {
+        let state = store.inspect(agent_id)?.state;
+        match state.as_str() {
+            "awaiting_approval" | "waiting_timer" | "waiting_event" => {
+                let action = if state == "awaiting_approval" {
+                    store
+                        .actions(agent_id)?
+                        .into_iter()
+                        .find(|a| a["status"] == "approval_pending")
+                        .and_then(|a| a["id"].as_str().map(str::to_owned))
+                } else {
+                    None
+                };
+                if state == "waiting_timer" && store.wake_due_agent(agent_id)? {
+                    waiting = None;
+                    continue;
+                }
+                if !options.wait {
+                    return Ok(report(
+                        agent_id,
+                        state.clone(),
+                        match state.as_str() {
+                            "awaiting_approval" => "approval_required",
+                            "waiting_timer" => "waiting_timer",
+                            _ => "waiting_event",
+                        },
+                        steps,
+                        action,
+                    ));
+                }
+                if steps >= options.max_steps {
+                    return Ok(report(agent_id, state, "step_limit", steps, action));
+                }
+                let since = match &waiting {
+                    Some((old, since)) if old == &state => *since,
+                    _ => {
+                        let now = Instant::now();
+                        waiting = Some((state.clone(), now));
+                        now
+                    }
+                };
+                if since.elapsed() >= options.max_idle {
+                    return Ok(report(agent_id, state, "wait_timeout", steps, action));
+                }
+                tokio::time::sleep(
+                    Duration::from_millis(200)
+                        .min(options.max_idle.saturating_sub(since.elapsed())),
+                )
+                .await;
+            }
+            "awaiting_review" => {
+                return Ok(report(agent_id, state, "review_required", steps, None))
+            }
+            "needs_reconciliation" => {
+                return Ok(report(
+                    agent_id,
+                    state,
+                    "reconciliation_required",
+                    steps,
+                    None,
+                ))
+            }
+            "created" | "ready" => {
+                waiting = None;
+                if steps >= options.max_steps {
+                    return Ok(report(agent_id, state, "step_limit", steps, None));
+                }
+                match store.remaining_model_calls(agent_id)? {
+                    None => {
+                        return Ok(report(
+                            agent_id,
+                            state,
+                            "provider_unconfigured",
+                            steps,
+                            None,
+                        ))
+                    }
+                    Some(0) => {
+                        return Ok(report(
+                            agent_id,
+                            state,
+                            "model_budget_exhausted",
+                            steps,
+                            None,
+                        ))
+                    }
+                    Some(_) => {}
+                }
+                let messages = store.agent_context(agent_id)?;
+                let tools = agent::tool_schemas(&store.granted_tools(agent_id)?);
+                let (call, config) = store.begin_agent_call(agent_id, &messages)?;
+                steps += 1;
+                match model.complete(&config, &messages, &tools).await {
+                    Ok(reply) => {
+                        if let Err(error) = store.finish_agent_decision(agent_id, &call, &reply) {
+                            store.mark_model_call_uncertain(agent_id, &call)?;
+                            return Err(error);
+                        }
+                    }
+                    Err(_) => {
+                        store.mark_model_call_uncertain(agent_id, &call)?;
+                        return Ok(report(
+                            agent_id,
+                            "needs_reconciliation".into(),
+                            "model_outcome_unknown",
+                            steps,
+                            None,
+                        ));
+                    }
+                }
+            }
+            "action_ready" => {
+                waiting = None;
+                let approved: Vec<_> = store
+                    .actions(agent_id)?
+                    .into_iter()
+                    .filter(|a| a["status"] == "approved")
+                    .collect();
+                ensure!(
+                    approved.len() == 1,
+                    "agent must have exactly one approved action"
+                );
+                let action = approved[0]["id"]
+                    .as_str()
+                    .expect("journal action id")
+                    .to_owned();
+                if steps >= options.max_steps {
+                    return Ok(report(agent_id, state, "step_limit", steps, Some(action)));
+                }
+                let tool = approved[0]["tool"].as_str().expect("journal action tool");
+                let result = match tool {
+                    READ_TOOL => store.execute_workspace_read(agent_id, &action).map(|_| ()),
+                    WRITE_NEW_TOOL => store
+                        .execute_workspace_write_new(agent_id, &action)
+                        .map(|_| ()),
+                    _ => {
+                        return Ok(report(
+                            agent_id,
+                            state,
+                            "unsupported_action",
+                            steps,
+                            Some(action),
+                        ))
+                    }
+                };
+                steps += 1;
+                if result.is_err() {
+                    let now = store.inspect(agent_id)?.state;
+                    if now == "action_ready" {
+                        return Ok(report(
+                            agent_id,
+                            now,
+                            "action_not_authorized",
+                            steps,
+                            Some(action),
+                        ));
+                    }
+                    if now == "needs_reconciliation" {
+                        return Ok(report(
+                            agent_id,
+                            now,
+                            "reconciliation_required",
+                            steps,
+                            Some(action),
+                        ));
+                    }
+                    ensure!(now == "ready", "unexpected action failure state");
+                }
+            }
+            _ => return Ok(report(agent_id, state, "stopped", steps, None)),
+        }
+    }
+}

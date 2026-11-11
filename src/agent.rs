@@ -15,6 +15,10 @@ pub fn tool_schemas(grants: &[String]) -> Vec<Value> {
     if grants.iter().any(|g| g == WRITE_NEW_TOOL) {
         tools.push(json!({"type":"function","function":{"name":"workspace_write_new","description":"Request creation of a new UTF-8 workspace file. Existing files cannot be replaced. Requires an operator approval.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}}));
     }
+    if grants.iter().any(|g| g == crate::schedule::CAPABILITY) {
+        tools.push(json!({"type":"function","function":{"name":"schedule_timer","description":"Sleep before continuing, from one second to seven days.","parameters":{"type":"object","properties":{"seconds":{"type":"integer","minimum":1,"maximum":604800}},"required":["seconds"],"additionalProperties":false}}}));
+        tools.push(json!({"type":"function","function":{"name":"schedule_event","description":"Wait for an explicitly signaled named event.","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}}}));
+    }
     tools
 }
 
