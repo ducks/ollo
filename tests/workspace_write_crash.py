@@ -1,0 +1,107 @@
+"""Opt-in Linux x86-64 crash test; traces a real workspace write, no test hooks.
+
+Requires ptrace of a child process (some container policies prohibit it).
+"""
+import ctypes
+import json
+import os
+from pathlib import Path
+import platform
+import signal
+import subprocess
+import tempfile
+
+if platform.system() != 'Linux' or platform.machine() != 'x86_64':
+    raise SystemExit('SKIP: requires Linux x86-64')
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ptrace.restype = ctypes.c_long
+PTRACE_TRACEME, PTRACE_SYSCALL, PTRACE_SETOPTIONS, PTRACE_GETREGS = 0, 24, 0x4200, 12
+PTRACE_O_TRACESYSGOOD = 1
+
+class Registers(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_ulonglong) for name in (
+        'r15 r14 r13 r12 rbp rbx r11 r10 r9 r8 rax rcx rdx rsi rdi '
+        'orig_rax rip cs eflags rsp ss fs_base gs_base ds es fs gs').split()]
+
+def trace(request, pid, address=0, data=0):
+    result = libc.ptrace(request, pid, ctypes.c_void_p(address), ctypes.c_void_p(data))
+    if result == -1:
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
+    return result
+
+def main():
+    binary = str(Path(os.environ.get('OLLO_BIN', 'target/debug/ollo')).resolve(strict=True))
+    with tempfile.TemporaryDirectory(prefix='ollo-real-write-crash-') as tmp:
+        root = Path(tmp)
+        workspace = root / 'workspace'
+        workspace.mkdir()
+        db = root / 'state.db'
+        def cli(*args):
+            result = subprocess.run([binary, '--db', str(db), *args], capture_output=True, text=True, timeout=15, check=True)
+            return json.loads(result.stdout)
+        agent = cli('create', '--workspace', str(workspace), '--objective', 'Create the approved fixture report.')['id']
+        cli('grant', agent, '--tool', 'workspace.write_new')
+        action = cli('workspace-write-new-request', agent, '--path', 'report.txt', '--content', 'durable report\n')['action_id']
+        pending = cli('actions', agent)[0]
+        cli('approve', agent, action, '--action-hash', pending['action_hash'], '--expires-at', '4102444800')
+        pid = os.fork()
+        if pid == 0:
+            try:
+                trace(PTRACE_TRACEME, 0)
+                os.kill(os.getpid(), signal.SIGSTOP)
+                os.execv(binary, [binary, '--db', str(db), 'serve', '--agent', agent, '--idle-timeout-seconds', '1'])
+            finally:
+                os._exit(127)
+        reaped = False
+        def timeout(_signum, _frame):
+            raise TimeoutError('timed out waiting for the destination link')
+        old_handler = signal.signal(signal.SIGALRM, timeout)
+        signal.alarm(30)
+        try:
+            _, status = os.waitpid(pid, 0)
+            if not os.WIFSTOPPED(status):
+                reaped = True
+                raise RuntimeError('child did not enter tracing stop; ptrace may be prohibited')
+            trace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACESYSGOOD)
+            trace(PTRACE_SYSCALL, pid)
+            while True:
+                _, status = os.waitpid(pid, 0)
+                if os.WIFEXITED(status) or os.WIFSIGNALED(status):
+                    reaped = True
+                    raise RuntimeError('service exited before the destination link')
+                sig = os.WSTOPSIG(status)
+                if sig == signal.SIGTRAP | 0x80:
+                    regs = Registers()
+                    trace(PTRACE_GETREGS, pid, 0, ctypes.addressof(regs))
+                    # A successful link/linkat return is zero. At syscall entry,
+                    # rax is -ENOSYS, so this only matches the exit stop.
+                    if regs.orig_rax in (86, 265) and regs.rax == 0 and (workspace / 'report.txt').exists():
+                        break
+                trace(PTRACE_SYSCALL, pid, 0, 0 if sig in (signal.SIGTRAP, signal.SIGSTOP, signal.SIGTRAP | 0x80) else sig)
+            assert (workspace / 'report.txt').read_text() == 'durable report\n'
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            reaped = True
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old_handler)
+            if not reaped:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+        result = cli('serve', '--agent', agent, '--idle-timeout-seconds', '1')
+        assert result['agents'][0]['reason'] == 'reconciliation_required', result
+        assert cli('inspect', agent)['state'] == 'needs_reconciliation'
+        assert cli('actions', agent)[0]['status'] == 'outcome_unknown'
+        assert (workspace / 'report.txt').read_text() == 'durable report\n'
+        cli('reconcile', agent, action, '--resolution', 'applied', '--evidence', 'Verified report.txt content on disk.')
+        assert cli('actions', agent)[0]['status'] == 'succeeded'
+        result = cli('serve', '--agent', agent, '--idle-timeout-seconds', '1')
+        assert result['agents'][0]['reason'] == 'provider_unconfigured', result
+        assert sum(event['kind'] == 'action_started' for event in cli('logs', agent)) == 1
+        assert (workspace / 'report.txt').read_text() == 'durable report\n'
+        print('PASS: killed real service after workspace link; recovery blocked replay until verified reconciliation.')
+
+if __name__ == '__main__':
+    main()
