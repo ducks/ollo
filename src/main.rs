@@ -20,6 +20,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Read runtime state without taking supervisor ownership.
+    Observe {
+        #[command(subcommand)]
+        command: ObserveCommand,
+    },
     /// Inspect and decide approvals while the supervisor owns the database.
     Approval {
         #[command(subcommand)]
@@ -268,6 +273,24 @@ enum ApprovalCommand {
         action_hash: String,
     },
 }
+
+#[derive(Subcommand)]
+enum ObserveCommand {
+    /// List agents in the database.
+    List,
+    Inspect {
+        agent: String,
+    },
+    Actions {
+        agent: String,
+    },
+    Logs {
+        agent: String,
+    },
+    Calls {
+        agent: String,
+    },
+}
 #[derive(Subcommand)]
 enum EvalCommand {
     /// Run an isolated deterministic evaluation suite.
@@ -286,6 +309,18 @@ async fn main() -> Result<()> {
         let report = ollo::eval::run(suite);
         println!("{}", serde_json::to_string_pretty(&report)?);
         anyhow::ensure!(report.status == "passed", "evaluation did not pass");
+        return Ok(());
+    }
+    if let Command::Observe { command } = &cli.command {
+        let client = ApprovalClient::open(&cli.db)?;
+        let result = match command {
+            ObserveCommand::List => json!(client.list()?),
+            ObserveCommand::Inspect { agent } => json!(client.inspect(agent)?),
+            ObserveCommand::Actions { agent } => json!(client.actions(agent)?),
+            ObserveCommand::Logs { agent } => json!(client.events(agent)?),
+            ObserveCommand::Calls { agent } => json!(client.model_calls(agent)?),
+        };
+        println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
     }
     if let Command::Approval { command } = &cli.command {
@@ -331,6 +366,7 @@ async fn main() -> Result<()> {
     }
     let mut store = Store::open(&cli.db)?;
     let result: Value = match cli.command {
+        Command::Observe { .. } => unreachable!("observe handled before opening the database"),
         Command::Eval { .. } => unreachable!("eval handled before opening the database"),
         Command::Approval { .. } => unreachable!("approval handled before opening the database"),
         Command::Create {

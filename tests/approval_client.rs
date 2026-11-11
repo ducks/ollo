@@ -119,6 +119,29 @@ fn approval_client_can_decide_without_stealing_ownership_or_recovering_live_work
     let client = ApprovalClient::open(&db).unwrap();
     assert_eq!(client.actions(&agent).unwrap()[0]["status"], "started");
     assert_eq!(client.inspect(&agent).unwrap().state, "running");
+    for (command, expected) in [("inspect", "running"), ("actions", "started")] {
+        let output = cli(&["observe", command, &agent]);
+        assert!(output.status.success());
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if command == "inspect" {
+            assert_eq!(value["state"], expected);
+        } else {
+            assert_eq!(value[0]["status"], expected);
+        }
+    }
+    let output = cli(&["observe", "logs", &agent]);
+    assert!(output.status.success());
+    let events: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(events.iter().any(|event| event["kind"] == "action_started"));
+    let output = cli(&["observe", "calls", &agent]);
+    assert!(output.status.success());
+    let calls: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(calls.is_empty());
+    let output = cli(&["observe", "list"]);
+    assert!(output.status.success());
+    let agents: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(agents[0]["id"], agent);
+    assert_eq!(client.actions(&agent).unwrap()[0]["status"], "started");
     drop(client);
     child.kill().unwrap();
     child.wait().unwrap();
@@ -133,6 +156,14 @@ fn approval_client_never_creates_or_migrates_databases() {
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("missing.db");
     assert!(ApprovalClient::open(&db).is_err());
+    assert!(!db.exists());
+    let output = Command::new(env!("CARGO_BIN_EXE_ollo"))
+        .arg("--db")
+        .arg(&db)
+        .args(["observe", "list"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
     assert!(!db.exists());
     let conn = rusqlite::Connection::open(&db).unwrap();
     conn.pragma_update(None, "user_version", 99).unwrap();

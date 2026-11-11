@@ -78,6 +78,8 @@ def main():
             cli('configure', agent, '--endpoint', f'http://127.0.0.1:{server.server_port}/v1/chat/completions', '--model', 'fixture', '--max-calls', '3')
             process = start()
             first = pending()
+            assert cli('observe', 'calls', agent)[0]['status'] == 'completed'
+            assert any(event['kind'] == 'approval_requested' for event in cli('observe', 'logs', agent))
             process.kill()
             process.communicate(timeout=5)
             process = None
