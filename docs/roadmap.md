@@ -3,7 +3,7 @@
 These phases describe the target milestone. The SQLite agent/action journal,
 manual approvals, a configurable provider for explicit single turns, persisted
 manual timer/event wakeups, the local report capability and Unix workspace
-reads and create-only workspace writes are partially implemented. A bounded, operator-started supervisor now drives agent turns and approved workspace actions. Agent-scheduled timers and events require an explicit capability, and wait mode resumes them while the supervisor is running. A persistent service that restarts supervisors automatically, sandboxed commands,
+reads and create-only workspace writes are partially implemented. A bounded, operator-started supervisor now drives agent turns and approved workspace actions. Agent-scheduled timers and events require an explicit capability, and wait mode resumes them while the supervisor is running. An explicitly configured multi-agent service can be restarted by an external process manager; durable service configuration and automatic installation are not implemented. Sandboxed commands,
 overwriting workspace files, enforced spending caps, portable export/import and the
 end-to-end acceptance demonstration remain unimplemented.
 
