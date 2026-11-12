@@ -161,6 +161,164 @@ fn rejected_truncated_and_empty_responses_cannot_be_accepted() {
         .unwrap();
     assert!(store.accept_completion(&agent, &call, "checked").is_err());
 }
+
+#[test]
+fn review_feedback_resumes_exact_response_and_survives_restart() {
+    let (root, mut store, agent) = setup();
+    let (call, _) = store
+        .begin_agent_call(&agent, &store.agent_context(&agent).unwrap())
+        .unwrap();
+    let reply = ModelReply {
+        model: None,
+        content: Some("draft".into()),
+        tool_calls: vec![],
+        finish_reason: Some("stop".into()),
+        usage: None,
+    };
+    store.finish_agent_decision(&agent, &call, &reply).unwrap();
+    let mut client = ollo::store::ApprovalClient::open(&root.path().join("db")).unwrap();
+    assert!(client
+        .request_revision(&agent, "wrong", "fix the draft")
+        .is_err());
+    assert!(client.request_revision(&agent, &call, " ").is_err());
+    client
+        .request_revision(&agent, &call, "fix the draft")
+        .unwrap();
+    assert!(client.request_revision(&agent, &call, "again").is_err());
+    assert!(client.accept_completion(&agent, &call, "too late").is_err());
+    drop(client);
+    drop(store);
+    let mut store = Store::open(&root.path().join("db")).unwrap();
+    let messages = store.agent_context(&agent).unwrap();
+    assert!(messages
+        .iter()
+        .any(|m| m["role"] == "assistant" && m["content"] == "draft"));
+    assert!(messages.last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .contains("fix the draft"));
+    let (second, _) = store.begin_agent_call(&agent, &messages).unwrap();
+    store
+        .finish_agent_decision(&agent, &second, &reply)
+        .unwrap();
+    store
+        .request_revision(&agent, &second, "one more change")
+        .unwrap();
+    let next = serde_json::to_string(&store.agent_context(&agent).unwrap()).unwrap();
+    assert_eq!(next.matches("fix the draft").count(), 1);
+    assert_eq!(next.matches("one more change").count(), 1);
+}
+
+#[test]
+fn feedback_after_rejected_tool_does_not_replay_the_tool_call() {
+    let (_root, mut store, agent) = setup();
+    let (call, _) = store
+        .begin_agent_call(&agent, &store.agent_context(&agent).unwrap())
+        .unwrap();
+    store
+        .finish_agent_decision(&agent, &call, &read_reply())
+        .unwrap();
+    assert!(store.actions(&agent).unwrap().is_empty());
+    store
+        .request_revision(&agent, &call, "continue without filesystem access")
+        .unwrap();
+    let messages = store.agent_context(&agent).unwrap();
+    assert!(messages
+        .iter()
+        .all(|message| message.get("tool_calls").is_none()));
+    assert!(serde_json::to_string(&messages)
+        .unwrap()
+        .contains("previous tool request was rejected"));
+    assert!(store.granted_tools(&agent).unwrap().is_empty());
+}
+
+#[test]
+fn feedback_is_preserved_when_the_next_model_call_is_interrupted() {
+    let (_root, mut store, agent) = setup();
+    let (call, _) = store
+        .begin_agent_call(&agent, &store.agent_context(&agent).unwrap())
+        .unwrap();
+    let reply = ModelReply {
+        model: None,
+        content: Some("draft".into()),
+        tool_calls: vec![],
+        finish_reason: Some("stop".into()),
+        usage: None,
+    };
+    store.finish_agent_decision(&agent, &call, &reply).unwrap();
+    store
+        .request_revision(&agent, &call, "fix the draft")
+        .unwrap();
+    let (interrupted, _) = store
+        .begin_agent_call(&agent, &store.agent_context(&agent).unwrap())
+        .unwrap();
+    store
+        .mark_model_call_uncertain(&agent, &interrupted)
+        .unwrap();
+    store
+        .reconcile_model_call(&agent, &interrupted, "provider response unavailable")
+        .unwrap();
+    let messages = serde_json::to_string(&store.agent_context(&agent).unwrap()).unwrap();
+    assert_eq!(messages.matches("fix the draft").count(), 1);
+}
+
+#[test]
+fn concurrent_review_decisions_cannot_both_win() {
+    use std::sync::{Arc, Barrier};
+    let (root, mut store, agent) = setup();
+    let (call, _) = store
+        .begin_agent_call(&agent, &store.agent_context(&agent).unwrap())
+        .unwrap();
+    let reply = ModelReply {
+        model: None,
+        content: Some("draft".into()),
+        tool_calls: vec![],
+        finish_reason: Some("stop".into()),
+        usage: None,
+    };
+    store.finish_agent_decision(&agent, &call, &reply).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let db = root.path().join("db");
+    let tasks: Vec<_> = [true, false]
+        .into_iter()
+        .map(|accept| {
+            let db = db.clone();
+            let agent = agent.clone();
+            let call = call.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let mut client = ollo::store::ApprovalClient::open(&db).unwrap();
+                barrier.wait();
+                if accept {
+                    client.accept_completion(&agent, &call, "checked").is_ok()
+                } else {
+                    client.request_revision(&agent, &call, "revise").is_ok()
+                }
+            })
+        })
+        .collect();
+    assert_eq!(
+        tasks
+            .into_iter()
+            .map(|task| task.join().unwrap())
+            .filter(|success| *success)
+            .count(),
+        1
+    );
+    let events = store.events(&agent).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["kind"] == "completion_accepted"
+                || event["kind"] == "review_feedback")
+            .count(),
+        1
+    );
+    assert!(matches!(
+        store.inspect(&agent).unwrap().state.as_str(),
+        "ready" | "completed"
+    ));
+}
 #[test]
 fn model_cannot_invent_a_grant_or_escape_workspace() {
     let (_root, mut store, agent) = setup();

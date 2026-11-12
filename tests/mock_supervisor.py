@@ -26,8 +26,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             assert 'Gamma' in request['messages'][-1]['content']
             message = {'content': None, 'tool_calls': [{'id': 'write-1', 'type': 'function', 'function': {'name': 'workspace_write_new', 'arguments': json.dumps({'path': 'report.txt', 'content': 'Alpha: developers, low. Beta: operators, medium. Gamma: enterprises, high.'})}}]}
             reason = 'tool_calls'
-        else:
+        elif n == 3:
             message = {'content': 'The report is ready for review.'}
+            reason = 'stop'
+        else:
+            assert 'mention the audience' in request['messages'][-1]['content']
+            message = {'content': 'The report compares the three audiences.'}
             reason = 'stop'
         payload = json.dumps({'model': 'fixture', 'choices': [{'message': message, 'finish_reason': reason}], 'usage': {'total_tokens': 7}}).encode()
         self.send_response(200)
@@ -75,7 +79,7 @@ def main():
             agent = cli('create', '--workspace', str(work), '--objective', 'Compare the supplied products and write a report.')['id']
             cli('grant', agent, '--tool', 'workspace.read')
             cli('grant', agent, '--tool', 'workspace.write_new')
-            cli('configure', agent, '--endpoint', f'http://127.0.0.1:{server.server_port}/v1/chat/completions', '--model', 'fixture', '--max-calls', '3')
+            cli('configure', agent, '--endpoint', f'http://127.0.0.1:{server.server_port}/v1/chat/completions', '--model', 'fixture', '--max-calls', '4' if serve else '3')
             process = start()
             first = pending()
             assert cli('observe', 'calls', agent)[0]['status'] == 'completed'
@@ -96,6 +100,17 @@ def main():
                     time.sleep(0.05)
                 assert (work / 'report.txt').read_text() == 'Alpha: developers, low. Beta: operators, medium. Gamma: enterprises, high.'
                 final_call = cli('observe', 'calls', agent)[-1]['id']
+                cli('approval', 'revise', agent, '--call', final_call, '--feedback', 'Please mention the audience.')
+                deadline = time.monotonic() + 15
+                while True:
+                    calls = cli('observe', 'calls', agent)
+                    state = cli('observe', 'inspect', agent)['state']
+                    if len(calls) == 4 and calls[-1]['status'] == 'completed' and state == 'awaiting_review':
+                        break
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError('service did not return for review after feedback')
+                    time.sleep(0.05)
+                final_call = calls[-1]['id']
                 cli('approval', 'complete', agent, '--call', final_call, '--evidence', 'Verified fixture report on disk.')
                 assert cli('observe', 'inspect', agent)['state'] == 'completed'
             out, err = process.communicate(timeout=20)
@@ -108,12 +123,13 @@ def main():
             else:
                 assert result['reason'] == 'review_required', result
             assert (work / 'report.txt').read_text() == 'Alpha: developers, low. Beta: operators, medium. Gamma: enterprises, high.'
-            assert len(requests) == 3
+            assert len(requests) == (4 if serve else 3)
             events = cli('logs', agent)
             assert sum(e['kind'] == 'action_finished' for e in events) == 2
             if serve:
                 assert sum(e['kind'] == 'completion_accepted' for e in events) == 1
-            assert len(cli('calls', agent)) == 3
+                assert sum(e['kind'] == 'review_feedback' for e in events) == 1
+            assert len(cli('calls', agent)) == (4 if serve else 3)
             print('PASS: supervisor restarted after a kill, honored both approvals, and produced the verified fixture report.')
     finally:
         if process is not None and process.poll() is None:
