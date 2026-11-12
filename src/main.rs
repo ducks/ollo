@@ -239,6 +239,14 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum ApprovalCommand {
+    /// Request changes to an exact reviewed response without expanding authority.
+    Revise {
+        agent: String,
+        #[arg(long)]
+        call: String,
+        #[arg(long)]
+        feedback: String,
+    },
     /// Accept the latest completed agent response after reviewing its evidence.
     Complete {
         agent: String,
@@ -334,6 +342,14 @@ async fn main() -> Result<()> {
     if let Command::Approval { command } = &cli.command {
         let mut client = ApprovalClient::open(&cli.db)?;
         let result = match command {
+            ApprovalCommand::Revise {
+                agent,
+                call,
+                feedback,
+            } => {
+                client.request_revision(agent, call, feedback)?;
+                json!({"status":"ready", "call_id":call})
+            }
             ApprovalCommand::Complete {
                 agent,
                 call,
