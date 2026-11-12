@@ -11,6 +11,7 @@ import platform
 import signal
 import subprocess
 import tempfile
+import time
 
 if platform.system() != 'Linux' or platform.machine() != 'x86_64':
     raise SystemExit('SKIP: requires Linux x86-64')
@@ -94,11 +95,23 @@ def run_crash(after_link):
             if not reaped:
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)
+        service = subprocess.Popen([binary, '--db', str(db), 'serve', '--agent', agent, '--idle-timeout-seconds', '30'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 10
+            while cli('observe', 'inspect', agent)['state'] != 'needs_reconciliation':
+                assert service.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            observation = cli('observe', 'workspace-write', agent, action)
+            assert cli('observe', 'actions', agent)[0]['status'] == 'outcome_unknown'
+        finally:
+            if service.poll() is None:
+                service.kill()
+            service.communicate(timeout=10)
         result = cli('serve', '--agent', agent, '--idle-timeout-seconds', '1')
         assert result['agents'][0]['reason'] == 'reconciliation_required', result
         assert cli('inspect', agent)['state'] == 'needs_reconciliation'
         assert cli('actions', agent)[0]['status'] == 'outcome_unknown'
-        observation = cli('workspace-write-inspect', agent, action)
+        assert observation == cli('workspace-write-inspect', agent, action)
         assert observation['staging']['matches_requested_content'], observation
         if after_link:
             assert observation['same_file'], observation

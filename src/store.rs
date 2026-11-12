@@ -90,6 +90,13 @@ impl ApprovalClient {
     pub fn model_calls(&self, agent: &str) -> Result<Vec<Value>> {
         self.inner.model_calls(agent)
     }
+    pub fn inspect_workspace_write(
+        &self,
+        agent: &str,
+        action: &str,
+    ) -> Result<crate::workspace::WriteInspection> {
+        self.inner.inspect_workspace_write(agent, action)
+    }
     pub fn actions(&self, agent: &str) -> Result<Vec<Value>> {
         self.inner.actions(agent)
     }
@@ -120,6 +127,10 @@ impl ApprovalClient {
 
     pub fn set_dispatch_paused(&mut self, agent: &str, paused: bool) -> Result<()> {
         self.inner.set_dispatch_paused(agent, paused)
+    }
+
+    pub fn reconcile_model_call(&mut self, agent: &str, call: &str, evidence: &str) -> Result<()> {
+        self.inner.reconcile_model_call(agent, call, evidence)
     }
 }
 
@@ -1048,6 +1059,15 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state: String = tx
+            .query_row("SELECT state FROM agents WHERE id=?1", [agent], |r| {
+                r.get(0)
+            })
+            .context("agent not found")?;
+        ensure!(
+            state == "needs_reconciliation",
+            "agent is not awaiting reconciliation"
+        );
         let n=tx.execute("UPDATE model_calls SET status='reconciled' WHERE id=?1 AND agent_id=?2 AND status='outcome_unknown'",params![call,agent])?;
         ensure!(n == 1, "model call does not need reconciliation");
         update_reconciliation_state(&tx, agent)?;
