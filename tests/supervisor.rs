@@ -104,6 +104,131 @@ fn approve(store: &mut Store, agent: &str, action: &str) {
 }
 
 #[tokio::test]
+async fn pause_survives_restart_and_preserves_an_approved_action() {
+    let (root, mut store, agent) = setup(5);
+    let mut model = Script::new(vec![tool(
+        "workspace_read",
+        json!({"path":"products.txt"}),
+        "r",
+    )]);
+    let first = supervisor::run(&mut store, &agent, &mut model, options())
+        .await
+        .unwrap();
+    let action = first.action_id.unwrap();
+    let mut client = ApprovalClient::open(&root.path().join("db")).unwrap();
+    client.set_dispatch_paused(&agent, true).unwrap();
+    client.set_dispatch_paused(&agent, true).unwrap();
+    approve(&mut store, &agent, &action);
+    assert!(store.inspect(&agent).unwrap().dispatch_paused);
+    assert!(store.execute_workspace_read(&agent, &action).is_err());
+    assert_eq!(store.actions(&agent).unwrap()[0]["status"], "approved");
+    assert_eq!(
+        supervisor::run(&mut store, &agent, &mut model, options())
+            .await
+            .unwrap()
+            .reason,
+        "dispatch_paused"
+    );
+    drop(client);
+    drop(store);
+    let mut store = Store::open(&root.path().join("db")).unwrap();
+    assert!(store.inspect(&agent).unwrap().dispatch_paused);
+    let mut client = ApprovalClient::open(&root.path().join("db")).unwrap();
+    client.set_dispatch_paused(&agent, false).unwrap();
+    let mut model = Script::new(vec![final_reply()]);
+    let done = supervisor::run(&mut store, &agent, &mut model, options())
+        .await
+        .unwrap();
+    assert_eq!(done.reason, "review_required");
+    assert_eq!(store.actions(&agent).unwrap()[0]["status"], "succeeded");
+    let events = store.events(&agent).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["kind"] == "dispatch_paused")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["kind"] == "dispatch_resumed")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn pause_blocks_new_calls_and_event_delivery_does_not_unpause() {
+    let (root, mut store, agent) = setup(5);
+    store.wait_event(&agent, "continue").unwrap();
+    let mut client = ApprovalClient::open(&root.path().join("db")).unwrap();
+    client.set_dispatch_paused(&agent, true).unwrap();
+    client
+        .signal(&agent, "continue", json!({"ok":true}))
+        .unwrap();
+    assert_eq!(store.inspect(&agent).unwrap().state, "ready");
+    let messages = store.agent_context(&agent).unwrap();
+    assert!(store.begin_agent_call(&agent, &messages).is_err());
+    assert!(store.begin_model_call(&agent, &messages).is_err());
+    let mut model = Script::new(vec![final_reply()]);
+    assert_eq!(
+        supervisor::run(&mut store, &agent, &mut model, options())
+            .await
+            .unwrap()
+            .reason,
+        "dispatch_paused"
+    );
+    assert!(store.model_calls(&agent).unwrap().is_empty());
+    client.set_dispatch_paused(&agent, false).unwrap();
+    assert_eq!(
+        supervisor::run(&mut store, &agent, &mut model, options())
+            .await
+            .unwrap()
+            .reason,
+        "review_required"
+    );
+    assert!(model.seen[0].last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .contains("continue"));
+}
+
+#[tokio::test]
+async fn pause_during_an_inflight_model_call_takes_effect_after_its_result() {
+    struct PauseDuringCall {
+        db: std::path::PathBuf,
+        agent: String,
+    }
+    impl ModelDriver for PauseDuringCall {
+        fn complete<'a>(
+            &'a mut self,
+            _: &'a ProviderConfig,
+            _: &'a [Value],
+            _: &'a [Value],
+        ) -> Pin<Box<dyn Future<Output = Result<ModelReply>> + 'a>> {
+            Box::pin(async move {
+                ApprovalClient::open(&self.db)?.set_dispatch_paused(&self.agent, true)?;
+                Ok(tool("workspace_read", json!({"path":"products.txt"}), "r"))
+            })
+        }
+    }
+    let (root, mut store, agent) = setup(5);
+    let mut model = PauseDuringCall {
+        db: root.path().join("db"),
+        agent: agent.clone(),
+    };
+    let result = supervisor::run(&mut store, &agent, &mut model, options())
+        .await
+        .unwrap();
+    assert_eq!(result.reason, "dispatch_paused");
+    assert_eq!(result.steps, 1);
+    assert_eq!(store.inspect(&agent).unwrap().state, "awaiting_approval");
+    assert!(store.inspect(&agent).unwrap().dispatch_paused);
+    assert_eq!(store.model_calls(&agent).unwrap()[0]["status"], "completed");
+}
+
+#[tokio::test]
 async fn service_resumes_only_selected_agents_after_restart() {
     let (root, mut store, agent) = setup(5);
     let other_ws = root.path().join("other");

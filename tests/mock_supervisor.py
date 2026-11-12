@@ -84,11 +84,21 @@ def main():
             first = pending()
             assert cli('observe', 'calls', agent)[0]['status'] == 'completed'
             assert any(event['kind'] == 'approval_requested' for event in cli('observe', 'logs', agent))
+            if serve:
+                cli('approval', 'pause', agent)
+                approve(first)
+                time.sleep(0.5)
+                assert cli('observe', 'inspect', agent)['dispatch_paused']
+                assert cli('observe', 'actions', agent)[0]['status'] == 'approved'
             process.kill()
             process.communicate(timeout=5)
             process = None
-            approve(first)
+            if not serve:
+                approve(first)
             process = start()
+            if serve:
+                assert cli('observe', 'inspect', agent)['dispatch_paused']
+                cli('approval', 'resume', agent)
             second = pending()
             assert second['id'] != first['id']
             approve(second)
@@ -129,6 +139,8 @@ def main():
             if serve:
                 assert sum(e['kind'] == 'completion_accepted' for e in events) == 1
                 assert sum(e['kind'] == 'review_feedback' for e in events) == 1
+                assert sum(e['kind'] == 'dispatch_paused' for e in events) == 1
+                assert sum(e['kind'] == 'dispatch_resumed' for e in events) == 1
             assert len(cli('calls', agent)) == (4 if serve else 3)
             print('PASS: supervisor restarted after a kill, honored both approvals, and produced the verified fixture report.')
     finally:

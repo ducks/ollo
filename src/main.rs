@@ -239,6 +239,14 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum ApprovalCommand {
+    /// Prevent new top-level dispatches; running work is not cancelled.
+    Pause {
+        agent: String,
+    },
+    /// Allow dispatches again without changing the underlying agent state.
+    Resume {
+        agent: String,
+    },
     /// Request changes to an exact reviewed response without expanding authority.
     Revise {
         agent: String,
@@ -342,6 +350,14 @@ async fn main() -> Result<()> {
     if let Command::Approval { command } = &cli.command {
         let mut client = ApprovalClient::open(&cli.db)?;
         let result = match command {
+            ApprovalCommand::Pause { agent } => {
+                client.set_dispatch_paused(agent, true)?;
+                json!({"dispatch_paused":true})
+            }
+            ApprovalCommand::Resume { agent } => {
+                client.set_dispatch_paused(agent, false)?;
+                json!({"dispatch_paused":false})
+            }
             ApprovalCommand::Revise {
                 agent,
                 call,

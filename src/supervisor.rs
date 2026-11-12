@@ -2,7 +2,7 @@
 use crate::{
     agent,
     provider::{self, ModelReply, ProviderConfig},
-    store::Store,
+    store::{DispatchPaused, Store},
     workspace::{READ_TOOL, WRITE_NEW_TOOL},
 };
 use anyhow::{ensure, Result};
@@ -83,7 +83,11 @@ pub async fn run<M: ModelDriver>(
     let mut steps = 0;
     let mut waiting: Option<(String, Instant)> = None;
     loop {
-        let state = store.inspect(agent_id)?.state;
+        let agent = store.inspect(agent_id)?;
+        let state = agent.state;
+        if agent.dispatch_paused {
+            return Ok(report(agent_id, state, "dispatch_paused", steps, None));
+        }
         match state.as_str() {
             "awaiting_approval" | "waiting_timer" | "waiting_event" => {
                 let action = if state == "awaiting_approval" {
@@ -172,7 +176,19 @@ pub async fn run<M: ModelDriver>(
                 }
                 let messages = store.agent_context(agent_id)?;
                 let tools = agent::tool_schemas(&store.granted_tools(agent_id)?);
-                let (call, config) = store.begin_agent_call(agent_id, &messages)?;
+                let (call, config) = match store.begin_agent_call(agent_id, &messages) {
+                    Ok(call) => call,
+                    Err(error) if error.downcast_ref::<DispatchPaused>().is_some() => {
+                        return Ok(report(
+                            agent_id,
+                            store.inspect(agent_id)?.state,
+                            "dispatch_paused",
+                            steps,
+                            None,
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                };
                 steps += 1;
                 match model.complete(&config, &messages, &tools).await {
                     Ok(reply) => {
@@ -228,8 +244,17 @@ pub async fn run<M: ModelDriver>(
                     }
                 };
                 steps += 1;
-                if result.is_err() {
+                if let Err(error) = result {
                     let now = store.inspect(agent_id)?.state;
+                    if error.downcast_ref::<DispatchPaused>().is_some() {
+                        return Ok(report(
+                            agent_id,
+                            now,
+                            "dispatch_paused",
+                            steps,
+                            Some(action),
+                        ));
+                    }
                     if now == "action_ready" {
                         return Ok(report(
                             agent_id,
