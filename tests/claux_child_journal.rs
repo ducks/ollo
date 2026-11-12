@@ -97,8 +97,10 @@ fn version_seven_database_migrates_without_losing_agents() {
     let agent = store.create_agent("preserved objective", &ws).unwrap();
     drop(store);
     let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute_batch("DROP TABLE claux_child_requests; PRAGMA user_version=7;")
-        .unwrap();
+    conn.execute_batch(
+        "DROP TABLE agent_pauses; DROP TABLE claux_child_requests; PRAGMA user_version=7;",
+    )
+    .unwrap();
     drop(conn);
     let store = Store::open(&db).unwrap();
     assert_eq!(
@@ -112,7 +114,7 @@ fn version_seven_database_migrates_without_losing_agents() {
             .unwrap()
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
 }
 

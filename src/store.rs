@@ -9,7 +9,16 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
+
+#[derive(Debug)]
+pub struct DispatchPaused;
+impl std::fmt::Display for DispatchPaused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("agent dispatch is paused")
+    }
+}
+impl std::error::Error for DispatchPaused {}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Agent {
@@ -18,6 +27,7 @@ pub struct Agent {
     pub workspace: String,
     pub state: String,
     pub policy_revision: i64,
+    pub dispatch_paused: bool,
 }
 
 pub struct Store {
@@ -106,6 +116,10 @@ impl ApprovalClient {
 
     pub fn request_revision(&mut self, agent: &str, call: &str, feedback: &str) -> Result<()> {
         self.inner.request_revision(agent, call, feedback)
+    }
+
+    pub fn set_dispatch_paused(&mut self, agent: &str, paused: bool) -> Result<()> {
+        self.inner.set_dispatch_paused(agent, paused)
     }
 }
 
@@ -234,6 +248,13 @@ impl Store {
                 PRAGMA user_version=8; COMMIT;",
             )?;
         }
+        if version < 9 {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                CREATE TABLE agent_pauses(agent_id TEXT PRIMARY KEY REFERENCES agents(id));
+                PRAGMA user_version=9; COMMIT;",
+            )?;
+        }
         let mut store = Self {
             conn,
             _lock: Some(lock),
@@ -302,7 +323,7 @@ impl Store {
     pub fn inspect(&self, id: &str) -> Result<Agent> {
         self.conn
             .query_row(
-                "SELECT id,objective,workspace,state,policy_revision FROM agents WHERE id=?1",
+                "SELECT id,objective,workspace,state,policy_revision,EXISTS(SELECT 1 FROM agent_pauses p WHERE p.agent_id=agents.id) FROM agents WHERE id=?1",
                 [id],
                 |r| {
                     Ok(Agent {
@@ -311,10 +332,46 @@ impl Store {
                         workspace: r.get(2)?,
                         state: r.get(3)?,
                         policy_revision: r.get(4)?,
+                        dispatch_paused: r.get(5)?,
                     })
                 },
             )
             .context("agent not found")
+    }
+
+    /// Pause is an independent durable dispatch latch; in-flight work is not cancelled.
+    pub fn set_dispatch_paused(&mut self, agent: &str, paused: bool) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1)",
+            [agent],
+            |r| r.get(0),
+        )?;
+        ensure!(exists, "agent not found");
+        let changed = if paused {
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_pauses(agent_id) VALUES(?1)",
+                [agent],
+            )?
+        } else {
+            tx.execute("DELETE FROM agent_pauses WHERE agent_id=?1", [agent])?
+        };
+        if changed == 1 {
+            event(
+                &tx,
+                agent,
+                if paused {
+                    "dispatch_paused"
+                } else {
+                    "dispatch_resumed"
+                },
+                json!({}),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn wait_until(&mut self, agent: &str, due_at: i64) -> Result<()> {
@@ -637,6 +694,14 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (state, config, max_calls):(String,String,i64)=tx.query_row("SELECT a.state,p.config,p.max_calls FROM agents a JOIN provider_configs p ON p.agent_id=a.id WHERE a.id=?1",[agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).context("agent has no provider configuration")?;
+        let paused: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_pauses WHERE agent_id=?1)",
+            [agent],
+            |r| r.get(0),
+        )?;
+        if paused {
+            return Err(DispatchPaused.into());
+        }
         ensure!(
             matches!(state.as_str(), "created" | "ready"),
             "agent cannot request a model in state {state}"
@@ -998,7 +1063,7 @@ impl Store {
 
     pub fn list(&self) -> Result<Vec<Agent>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,objective,workspace,state,policy_revision FROM agents ORDER BY id",
+            "SELECT id,objective,workspace,state,policy_revision,EXISTS(SELECT 1 FROM agent_pauses p WHERE p.agent_id=agents.id) FROM agents ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(Agent {
@@ -1007,6 +1072,7 @@ impl Store {
                 workspace: r.get(2)?,
                 state: r.get(3)?,
                 policy_revision: r.get(4)?,
+                dispatch_paused: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1071,6 +1137,14 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let paused: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_pauses WHERE agent_id=?1)",
+            [agent],
+            |r| r.get(0),
+        )?;
+        if paused {
+            return Err(DispatchPaused.into());
+        }
         let (tool,hash,revision,status,current,workspace,args,state):(String,String,i64,String,i64,String,String,String) = tx.query_row(
             "SELECT a.tool,a.action_hash,a.policy_revision,a.status,g.policy_revision,g.workspace,a.args,g.state FROM actions a JOIN agents g ON a.agent_id=g.id WHERE a.id=?1 AND g.id=?2",
             params![action,agent], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).context("action not found")?;
