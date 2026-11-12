@@ -132,6 +132,18 @@ impl ApprovalClient {
     pub fn reconcile_model_call(&mut self, agent: &str, call: &str, evidence: &str) -> Result<()> {
         self.inner.reconcile_model_call(agent, call, evidence)
     }
+
+    /// Reconcile only a synchronous workspace write while dispatch is paused.
+    pub fn reconcile_workspace_write(
+        &mut self,
+        agent: &str,
+        action: &str,
+        resolution: &str,
+        evidence: &str,
+    ) -> Result<()> {
+        self.inner
+            .reconcile_workspace_write(agent, action, resolution, evidence)
+    }
 }
 
 impl Drop for Store {
@@ -1418,6 +1430,55 @@ impl Store {
                 evidence
             ],
         )?;
+        update_reconciliation_state(&tx, agent)?;
+        event(
+            &tx,
+            agent,
+            "action_reconciled",
+            json!({"action_id":action,"resolution":resolution,"evidence":evidence}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// No worker or external cleanup is involved in a workspace write. Require
+    /// an operator pause so the service cannot advance before cleanup/review.
+    pub fn reconcile_workspace_write(
+        &mut self,
+        agent: &str,
+        action: &str,
+        resolution: &str,
+        evidence: &str,
+    ) -> Result<()> {
+        ensure!(
+            matches!(resolution, "applied" | "not_applied"),
+            "resolution must be applied or not_applied"
+        );
+        ensure!(
+            !evidence.trim().is_empty() && evidence.len() <= 4096,
+            "reconciliation evidence required"
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let eligible: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM actions a JOIN agents g ON a.agent_id=g.id JOIN agent_pauses p ON p.agent_id=g.id WHERE a.id=?1 AND g.id=?2 AND a.tool=?3 AND a.status='outcome_unknown' AND g.state='needs_reconciliation')", params![action, agent, crate::workspace::WRITE_NEW_TOOL], |r| r.get(0))?;
+        ensure!(
+            eligible,
+            "agent must be paused with an uncertain workspace write"
+        );
+        let changed = tx.execute(
+            "UPDATE actions SET status=?2,outcome=?3 WHERE id=?1 AND status='outcome_unknown'",
+            params![
+                action,
+                if resolution == "applied" {
+                    "succeeded"
+                } else {
+                    "not_applied"
+                },
+                evidence
+            ],
+        )?;
+        ensure!(changed == 1, "action does not need reconciliation");
         update_reconciliation_state(&tx, agent)?;
         event(
             &tx,

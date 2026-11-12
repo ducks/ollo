@@ -103,29 +103,31 @@ def run_crash(after_link):
                 time.sleep(0.05)
             observation = cli('observe', 'workspace-write', agent, action)
             assert cli('observe', 'actions', agent)[0]['status'] == 'outcome_unknown'
+            assert observation['staging']['matches_requested_content'], observation
+            if after_link:
+                assert observation['same_file'], observation
+                assert observation['destination']['matches_requested_content'], observation
+                assert observation['destination']['links'] == 2, observation
+                assert (workspace / 'report.txt').read_text() == 'durable report\n'
+                resolution, evidence, expected_status = 'applied', 'Verified report.txt content on disk.', 'succeeded'
+            else:
+                assert not observation['same_file'], observation
+                assert not observation['destination']['exists'], observation
+                assert observation['staging']['links'] == 1, observation
+                resolution, evidence, expected_status = 'not_applied', 'Verified destination absent in quiescent workspace.', 'not_applied'
+            cli('approval', 'pause', agent)
+            cli('approval', 'reconcile-workspace-write', agent, action, '--resolution', resolution, '--evidence', evidence)
+            assert cli('observe', 'actions', agent)[0]['status'] == expected_status
+            assert cli('observe', 'inspect', agent)['dispatch_paused']
+            assert cli('observe', 'inspect', agent)['state'] == 'ready'
+            assert sum(event['kind'] == 'action_reconciled' for event in cli('observe', 'logs', agent)) == 1
         finally:
             if service.poll() is None:
                 service.kill()
             service.communicate(timeout=10)
-        result = cli('serve', '--agent', agent, '--idle-timeout-seconds', '1')
-        assert result['agents'][0]['reason'] == 'reconciliation_required', result
-        assert cli('inspect', agent)['state'] == 'needs_reconciliation'
-        assert cli('actions', agent)[0]['status'] == 'outcome_unknown'
-        assert observation == cli('workspace-write-inspect', agent, action)
-        assert observation['staging']['matches_requested_content'], observation
-        if after_link:
-            assert observation['same_file'], observation
-            assert observation['destination']['matches_requested_content'], observation
-            assert observation['destination']['links'] == 2, observation
-            assert (workspace / 'report.txt').read_text() == 'durable report\n'
-            cli('reconcile', agent, action, '--resolution', 'applied', '--evidence', 'Verified report.txt content on disk.')
-            assert cli('actions', agent)[0]['status'] == 'succeeded'
-        else:
-            assert not observation['same_file'], observation
-            assert not observation['destination']['exists'], observation
-            assert observation['staging']['links'] == 1, observation
-            cli('reconcile', agent, action, '--resolution', 'not_applied', '--evidence', 'Verified destination absent in quiescent workspace.')
-            assert cli('actions', agent)[0]['status'] == 'not_applied'
+        assert cli('inspect', agent)['dispatch_paused']
+        assert cli('actions', agent)[0]['status'] == expected_status
+        cli('approval', 'resume', agent)
         result = cli('serve', '--agent', agent, '--idle-timeout-seconds', '1')
         assert result['agents'][0]['reason'] == 'provider_unconfigured', result
         assert sum(event['kind'] == 'action_started' for event in cli('logs', agent)) == 1

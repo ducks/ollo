@@ -239,6 +239,15 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum ApprovalCommand {
+    /// Reconcile an uncertain workspace write while paused and the service runs.
+    ReconcileWorkspaceWrite {
+        agent: String,
+        action: String,
+        #[arg(long)]
+        resolution: String,
+        #[arg(long)]
+        evidence: String,
+    },
     /// Reconcile an uncertain model call while the service is running.
     ReconcileCall {
         agent: String,
@@ -365,6 +374,15 @@ async fn main() -> Result<()> {
     if let Command::Approval { command } = &cli.command {
         let mut client = ApprovalClient::open(&cli.db)?;
         let result = match command {
+            ApprovalCommand::ReconcileWorkspaceWrite {
+                agent,
+                action,
+                resolution,
+                evidence,
+            } => {
+                client.reconcile_workspace_write(agent, action, resolution, evidence)?;
+                json!({"status":"reconciled", "action_id":action})
+            }
             ApprovalCommand::ReconcileCall {
                 agent,
                 call,

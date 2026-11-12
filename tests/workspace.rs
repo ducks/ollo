@@ -344,3 +344,59 @@ fn inspection_reports_uncertain_write_without_resolving_it() {
     symlink(root.path().join("state.db"), work.join("result")).unwrap();
     assert!(store.inspect_workspace_write(&agent, &action).is_err());
 }
+
+#[test]
+fn live_write_reconciliation_requires_pause_and_cannot_reconcile_other_tools() {
+    use ollo::{store::ApprovalClient, workspace::WRITE_NEW_TOOL};
+    let (root, mut store, agent) = setup();
+    store.grant(&agent, WRITE_NEW_TOOL).unwrap();
+    let action = store
+        .request_workspace_write_new(&agent, "result", "data")
+        .unwrap();
+    approve(&mut store, &agent, &action);
+    store.claim_action(&agent, &action).unwrap();
+    drop(store);
+    let store = Store::open(&root.path().join("state.db")).unwrap();
+    let mut client = ApprovalClient::open(&root.path().join("state.db")).unwrap();
+    assert!(client
+        .reconcile_workspace_write(&agent, &action, "applied", "checked")
+        .is_err());
+    client.set_dispatch_paused(&agent, true).unwrap();
+    assert!(client
+        .reconcile_workspace_write(&agent, &action, "applied", " ")
+        .is_err());
+    assert!(client
+        .reconcile_workspace_write(&agent, &action, "invalid", "checked")
+        .is_err());
+    assert!(client
+        .reconcile_workspace_write(&agent, "wrong", "applied", "checked")
+        .is_err());
+    client
+        .reconcile_workspace_write(&agent, &action, "not_applied", "destination absent")
+        .unwrap();
+    assert!(client
+        .reconcile_workspace_write(&agent, &action, "not_applied", "again")
+        .is_err());
+    assert_eq!(store.actions(&agent).unwrap()[0]["status"], "not_applied");
+    assert_eq!(store.inspect(&agent).unwrap().state, "ready");
+    assert!(store.inspect(&agent).unwrap().dispatch_paused);
+
+    let (other_root, mut other, other_agent) = setup();
+    other.grant(&other_agent, "example.worker").unwrap();
+    let other_action = other
+        .propose(&other_agent, "example.worker", serde_json::json!({}))
+        .unwrap();
+    approve(&mut other, &other_agent, &other_action);
+    other.claim_action(&other_agent, &other_action).unwrap();
+    drop(other);
+    let other = Store::open(&other_root.path().join("state.db")).unwrap();
+    let mut client = ApprovalClient::open(&other_root.path().join("state.db")).unwrap();
+    client.set_dispatch_paused(&other_agent, true).unwrap();
+    assert!(client
+        .reconcile_workspace_write(&other_agent, &other_action, "applied", "checked")
+        .is_err());
+    assert_eq!(
+        other.actions(&other_agent).unwrap()[0]["status"],
+        "outcome_unknown"
+    );
+}
