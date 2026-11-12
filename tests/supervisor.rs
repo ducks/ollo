@@ -426,7 +426,7 @@ async fn signals_resume_waiting_agent_and_idle_does_not_call_model() {
 
 #[tokio::test]
 async fn interrupted_model_call_does_not_consume_an_event() {
-    let (_root, mut store, agent) = setup(3);
+    let (root, mut store, agent) = setup(3);
     store.wait_event(&agent, "fixture.ready").unwrap();
     store
         .signal(&agent, "fixture.ready", json!({"sequence":17}))
@@ -440,10 +440,28 @@ async fn interrupted_model_call_does_not_consume_an_event() {
         .as_str()
         .unwrap()
         .to_owned();
-    store
-        .reconcile_model_call(&agent, &call, "mock provider failed")
+    let mut client = ApprovalClient::open(&root.path().join("db")).unwrap();
+    client.set_dispatch_paused(&agent, true).unwrap();
+    assert!(client
+        .reconcile_model_call(&agent, "wrong", "checked")
+        .is_err());
+    assert!(client.reconcile_model_call(&agent, &call, " ").is_err());
+    client
+        .reconcile_model_call(&agent, &call, "mock provider failed; usage unknown")
         .unwrap();
+    assert!(client.reconcile_model_call(&agent, &call, "again").is_err());
+    assert_eq!(store.inspect(&agent).unwrap().state, "ready");
+    assert!(store.inspect(&agent).unwrap().dispatch_paused);
     let mut retry = Script::new(vec![final_reply()]);
+    assert_eq!(
+        supervisor::run(&mut store, &agent, &mut retry, options())
+            .await
+            .unwrap()
+            .reason,
+        "dispatch_paused"
+    );
+    assert!(retry.seen.is_empty());
+    client.set_dispatch_paused(&agent, false).unwrap();
     let result = supervisor::run(&mut store, &agent, &mut retry, options())
         .await
         .unwrap();

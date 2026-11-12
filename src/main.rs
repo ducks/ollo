@@ -239,6 +239,13 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum ApprovalCommand {
+    /// Reconcile an uncertain model call while the service is running.
+    ReconcileCall {
+        agent: String,
+        call: String,
+        #[arg(long)]
+        evidence: String,
+    },
     /// Prevent new top-level dispatches; running work is not cancelled.
     Pause {
         agent: String,
@@ -314,6 +321,11 @@ enum ObserveCommand {
     Calls {
         agent: String,
     },
+    /// Inspect an uncertain workspace write without changing it.
+    WorkspaceWrite {
+        agent: String,
+        action: String,
+    },
 }
 #[derive(Subcommand)]
 enum EvalCommand {
@@ -343,6 +355,9 @@ async fn main() -> Result<()> {
             ObserveCommand::Actions { agent } => json!(client.actions(agent)?),
             ObserveCommand::Logs { agent } => json!(client.events(agent)?),
             ObserveCommand::Calls { agent } => json!(client.model_calls(agent)?),
+            ObserveCommand::WorkspaceWrite { agent, action } => {
+                json!(client.inspect_workspace_write(agent, action)?)
+            }
         };
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
@@ -350,6 +365,14 @@ async fn main() -> Result<()> {
     if let Command::Approval { command } = &cli.command {
         let mut client = ApprovalClient::open(&cli.db)?;
         let result = match command {
+            ApprovalCommand::ReconcileCall {
+                agent,
+                call,
+                evidence,
+            } => {
+                client.reconcile_model_call(agent, call, evidence)?;
+                json!({"status":"reconciled", "call_id":call})
+            }
             ApprovalCommand::Pause { agent } => {
                 client.set_dispatch_paused(agent, true)?;
                 json!({"dispatch_paused":true})
