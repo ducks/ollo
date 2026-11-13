@@ -2,13 +2,16 @@
 use crate::{
     provider,
     store::Store,
-    workspace::{READ_TOOL, WRITE_NEW_TOOL},
+    workspace::{LIST_TOOL, READ_TOOL, WRITE_NEW_TOOL},
 };
 use anyhow::Result;
 use serde_json::{json, Value};
 
 pub fn tool_schemas(grants: &[String]) -> Vec<Value> {
     let mut tools = Vec::new();
+    if grants.iter().any(|g| g == LIST_TOOL) {
+        tools.push(json!({"type":"function","function":{"name":"workspace_list","description":"List up to 128 names and types in one workspace directory; use '.' for the root. Requires operator approval.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}));
+    }
     if grants.iter().any(|g| g == READ_TOOL) {
         tools.push(json!({"type":"function","function":{"name":"workspace_read","description":"Request a bounded UTF-8 file read in the workspace. Requires an operator approval.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}));
     }

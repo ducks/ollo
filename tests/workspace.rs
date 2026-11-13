@@ -41,6 +41,54 @@ fn reads_only_with_grant_and_exact_approval_and_records_result() {
     assert!(records[0]["outcome"].as_str().unwrap().contains("hello"));
     assert!(store.execute_workspace_read(&agent, &action).is_err());
 }
+
+#[test]
+fn directory_listing_is_bounded_approved_and_does_not_follow_symlinks() {
+    use ollo::workspace::{LIST_TOOL, MAX_LIST_ENTRIES};
+    let (root, mut store, agent) = setup();
+    let work = root.path().join("work");
+    fs::create_dir(work.join("src")).unwrap();
+    fs::write(work.join("README.md"), "hi").unwrap();
+    symlink(root.path(), work.join("outside")).unwrap();
+    assert!(store.request_workspace_list(&agent, "../outside").is_err());
+    let denied = store.request_workspace_list(&agent, ".").unwrap();
+    approve(&mut store, &agent, &denied);
+    assert!(store.execute_workspace_list(&agent, &denied).is_err());
+    store.abandon(&agent, &denied).unwrap();
+    store.grant(&agent, LIST_TOOL).unwrap();
+    let action = store.request_workspace_list(&agent, ".").unwrap();
+    assert!(store.execute_workspace_list(&agent, &action).is_err());
+    approve(&mut store, &agent, &action);
+    let result = store.execute_workspace_list(&agent, &action).unwrap();
+    assert!(!result.truncated);
+    assert_eq!(
+        result
+            .entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind))
+            .collect::<Vec<_>>(),
+        vec![
+            ("README.md", "file"),
+            ("outside", "symlink"),
+            ("src", "directory")
+        ]
+    );
+    let escape = store.request_workspace_list(&agent, "outside").unwrap();
+    approve(&mut store, &agent, &escape);
+    assert!(store.execute_workspace_list(&agent, &escape).is_err());
+    assert_eq!(
+        store.actions(&agent).unwrap().last().unwrap()["status"],
+        "failed_known"
+    );
+    for i in 0..(MAX_LIST_ENTRIES + 1) {
+        fs::write(work.join("src").join(format!("entry-{i:03}")), "").unwrap();
+    }
+    let many = store.request_workspace_list(&agent, "src").unwrap();
+    approve(&mut store, &agent, &many);
+    let result = store.execute_workspace_list(&agent, &many).unwrap();
+    assert_eq!(result.entries.len(), MAX_LIST_ENTRIES);
+    assert!(result.truncated);
+}
 #[test]
 fn approval_does_not_grant_read_capability() {
     let (root, mut store, agent) = setup();

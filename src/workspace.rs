@@ -8,6 +8,8 @@ use std::io::Read;
 use std::path::{Component, Path};
 
 pub const READ_TOOL: &str = "workspace.read";
+pub const LIST_TOOL: &str = "workspace.list";
+pub const MAX_LIST_ENTRIES: usize = 128;
 pub const MAX_READ_BYTES: usize = 8192;
 pub const WRITE_NEW_TOOL: &str = "workspace.write_new";
 pub const MAX_WRITE_BYTES: usize = 8192;
@@ -15,6 +17,7 @@ pub const MAX_WRITE_BYTES: usize = 8192;
 pub(crate) fn canonical_model_tool(name: &str) -> Option<&'static str> {
     match name {
         "workspace_read" => Some(READ_TOOL),
+        "workspace_list" => Some(LIST_TOOL),
         "workspace_write_new" => Some(WRITE_NEW_TOOL),
         _ => None,
     }
@@ -31,6 +34,19 @@ pub struct ReadResult {
     pub path: String,
     pub content: String,
     pub bytes: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ListResult {
+    pub path: String,
+    pub entries: Vec<ListEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ListEntry {
+    pub name: String,
+    pub kind: &'static str,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -76,9 +92,21 @@ fn validate_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_list_path(path: &str) -> Result<()> {
+    if path == "." {
+        Ok(())
+    } else {
+        validate_path(path)
+    }
+}
+
 /// Validate a model-authored tool proposal before it enters the action journal.
 pub(crate) fn validate_tool_request(tool: &str, args: &serde_json::Value) -> Result<()> {
     match tool {
+        LIST_TOOL => {
+            let input: ReadArgs = serde_json::from_value(args.clone())?;
+            validate_list_path(&input.path)
+        }
         READ_TOOL => {
             let input: ReadArgs = serde_json::from_value(args.clone())?;
             validate_path(&input.path)
@@ -97,6 +125,96 @@ pub(crate) fn validate_tool_request(tool: &str, args: &serde_json::Value) -> Res
 }
 
 impl Store {
+    pub fn request_workspace_list(&mut self, agent: &str, path: &str) -> Result<String> {
+        validate_list_path(path)?;
+        self.propose(agent, LIST_TOOL, json!({"path":path}))
+    }
+
+    /// Bounded, nonrecursive directory metadata, independently approval-gated.
+    #[cfg(unix)]
+    pub fn execute_workspace_list(&mut self, agent: &str, action: &str) -> Result<ListResult> {
+        use cap_std::ambient_authority;
+        use cap_std::fs::{Dir, MetadataExt, OpenOptions, OpenOptionsExt};
+        let (tool,args,workspace,device,inode):(String,String,String,Option<String>,Option<String>)=self.conn.query_row(
+            "SELECT a.tool,a.args,g.workspace,g.workspace_device,g.workspace_inode FROM actions a JOIN agents g ON g.id=a.agent_id WHERE a.id=?1 AND a.agent_id=?2",params![action,agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).context("action not found")?;
+        ensure!(tool == LIST_TOOL, "action is not a workspace list");
+        let input: ReadArgs = serde_json::from_str(&args)?;
+        validate_list_path(&input.path)?;
+        let expected_device = device.context("workspace identity is not pinned")?;
+        let expected_inode = inode.context("workspace identity is not pinned")?;
+        ensure!(
+            !self.db_path.starts_with(Path::new(&workspace)),
+            "workspace cannot contain the Ollo database"
+        );
+        self.claim_action(agent, action)?;
+        let listing = (|| -> Result<ListResult> {
+            let dir = Dir::open_ambient_dir(&workspace, ambient_authority())?;
+            let root = dir.dir_metadata()?;
+            ensure!(
+                root.dev().to_string() == expected_device
+                    && root.ino().to_string() == expected_inode,
+                "workspace identity changed"
+            );
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            let target = Dir::from_std_file(dir.open_with(&input.path, &options)?.into_std());
+            let mut entries = Vec::new();
+            let mut iter = target.entries()?;
+            let mut encoded_bytes = 0usize;
+            let mut truncated = false;
+            for _ in 0..MAX_LIST_ENTRIES {
+                let Some(entry) = iter.next() else { break };
+                let entry = entry?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("directory contains a non-UTF-8 name"))?;
+                let file_type = entry.file_type()?;
+                let kind = if file_type.is_dir() {
+                    "directory"
+                } else if file_type.is_file() {
+                    "file"
+                } else if file_type.is_symlink() {
+                    "symlink"
+                } else {
+                    "other"
+                };
+                let entry = ListEntry { name, kind };
+                let size = serde_json::to_vec(&entry)?.len() + 1;
+                if encoded_bytes + size > 32768 {
+                    truncated = true;
+                    break;
+                }
+                encoded_bytes += size;
+                entries.push(entry);
+            }
+            if !truncated {
+                truncated = iter.next().transpose()?.is_some();
+            }
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(ListResult {
+                path: input.path,
+                entries,
+                truncated,
+            })
+        })();
+        match listing {
+            Ok(result) => {
+                self.finish_action(agent, action, true, &serde_json::to_string(&result)?)?;
+                Ok(result)
+            }
+            Err(error) => {
+                self.finish_action(agent, action, false, "workspace listing failed")?;
+                Err(error)
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    pub fn execute_workspace_list(&mut self, _agent: &str, _action: &str) -> Result<ListResult> {
+        anyhow::bail!("workspace tools are unavailable on this platform")
+    }
     /// Inspect an uncertain write without changing the journal or filesystem.
     #[cfg(unix)]
     pub fn inspect_workspace_write(&self, agent: &str, action: &str) -> Result<WriteInspection> {
