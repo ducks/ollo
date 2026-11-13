@@ -12,6 +12,8 @@ pub mod provider_bridge;
 pub mod store;
 #[cfg(target_os = "linux")]
 pub mod worker_cgroup;
+#[cfg(target_os = "linux")]
+mod worker_read;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod worker_seccomp;
 pub mod workspace;

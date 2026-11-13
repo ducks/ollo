@@ -45,6 +45,12 @@ pub struct LaunchSpec {
     pub cpu_quota_us: u32,
     pub max_model_calls: usize,
     pub max_gate_calls: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_workspace_read: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// Hash an operator-selected executable for inclusion in the exact approval.
@@ -129,6 +135,19 @@ pub fn start(
         crate::worker_cgroup::recover_planned(store, Some((agent, parent)))? == 0,
         "worker cgroup intent requires operator attention"
     );
+    let grants = store.granted_tools(agent)?;
+    ensure!(
+        grants.iter().any(|grant| grant == TOOL),
+        "worker capability is not granted"
+    );
+    if spec.allow_workspace_read {
+        ensure!(
+            grants
+                .iter()
+                .any(|grant| grant == crate::workspace::READ_TOOL),
+            "workspace.read capability is not granted"
+        );
+    }
     let (workspace,dev,ino,config):(String,Option<String>,Option<String>,String)=store.conn.query_row("SELECT g.workspace,g.workspace_device,g.workspace_inode,p.config FROM agents g JOIN provider_configs p ON p.agent_id=g.id WHERE g.id=?1",[agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).context("worker provider configuration unavailable")?;
     let provider_config: ProviderConfig = serde_json::from_str(&config)?;
     provider_config.validate()?;
@@ -156,11 +175,15 @@ pub fn start(
     let model = serde_json::to_string(&provider_config.model)?;
     fs::write(&config_path,format!("default_model = \"worker\"\nmax_tokens = {}\n[providers.bridge]\ntype = \"openai\"\nbase_url = \"http://127.0.0.1:18080/v1\"\napi_key_env = \"CLAUX_BRIDGE_KEY\"\n[model_profiles.worker]\nprovider = \"bridge\"\nmodel = {model}\ncontext_window = 32000\n",provider_config.max_output_tokens))?;
     let script = files.path().join("run.sh");
-    fs::write(&script,b"#!/bin/sh\nset -eu\n/usr/bin/socat -d -d TCP-LISTEN:18080,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/ollo/provider.sock 2>/tmp/relay.log &\nrelay=$!\ntrap 'kill $relay 2>/dev/null || :; wait $relay 2>/dev/null || :' EXIT\nn=0\nuntil grep -q 'listening on' /tmp/relay.log; do\n  kill -0 $relay || exit 1\n  n=$((n+1)); [ $n -le 40 ] || exit 1\n  sleep 0.05\ndone\n/run/ollo/claux --config /run/ollo/config.toml --print \"$(cat /run/ollo/prompt)\" --permission-mode bypass --permission-gate /run/ollo/gate --output-format json\n")?;
+    fs::write(&script,b"#!/bin/sh\nset -eu\n/usr/bin/socat -d -d TCP-LISTEN:18080,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/ollo/provider.sock 2>/tmp/relay.log &\nrelay=$!\ntrap 'kill $relay 2>/dev/null || :; wait $relay 2>/dev/null || :' EXIT\nn=0\nuntil grep -q 'listening on' /tmp/relay.log; do\n  kill -0 $relay || exit 1\n  n=$((n+1)); [ $n -le 40 ] || exit 1\n  sleep 0.05\ndone\n/run/ollo/claux --config /run/ollo/config.toml --print \"$(cat /run/ollo/prompt)\" --native-fs-policy workspace_only --permission-mode bypass --permission-gate /run/ollo/gate --output-format json\n")?;
     let gate_script = files.path().join("gate.sh");
     fs::write(
         &gate_script,
-        b"#!/bin/sh\nexec /run/ollo/gatebin --socket /run/ollo/gate.sock\n",
+        if spec.allow_workspace_read {
+            "#!/bin/sh\nexec /run/ollo/gatebin --socket /run/ollo/gate.sock --allow-read\n"
+        } else {
+            "#!/bin/sh\nexec /run/ollo/gatebin --socket /run/ollo/gate.sock\n"
+        },
     )?;
     for path in [&script, &gate_script] {
         fs::set_permissions(path, fs::Permissions::from_mode(0o500))?;
@@ -168,7 +191,8 @@ pub fn start(
     let stdout_path = files.path().join("stdout");
     let stdout = File::create(&stdout_path)?;
     let stderr = File::create(files.path().join("stderr"))?;
-    let gate = claux_ipc::ManagedListener::bind(agent, parent, spec.max_gate_calls)?;
+    let gate = claux_ipc::ManagedListener::bind(agent, parent, spec.max_gate_calls)?
+        .with_workspace(workspace_handle.try_clone()?);
     let provider =
         provider_bridge::ManagedListener::bind(agent, parent, TOOL, spec.max_model_calls)?;
     let planned_path = WorkerCgroup::plan(&spec.cgroup_parent)?;

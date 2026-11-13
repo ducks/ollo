@@ -9,7 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Agent {
@@ -209,6 +209,26 @@ impl Store {
                     PRIMARY KEY(parent_action_id,request_id)
                 );
                 PRAGMA user_version=8; COMMIT;",
+            )?;
+        }
+        if version < 9 {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                ALTER TABLE claux_child_requests RENAME TO claux_child_requests_v8;
+                CREATE TABLE claux_child_requests(
+                    parent_action_id TEXT NOT NULL REFERENCES actions(id),
+                    request_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL REFERENCES agents(id),
+                    policy_revision INTEGER NOT NULL,
+                    tool TEXT NOT NULL,
+                    binding TEXT NOT NULL,
+                    decision TEXT NOT NULL CHECK(decision IN ('denied','allowed')),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(parent_action_id,request_id)
+                );
+                INSERT INTO claux_child_requests SELECT * FROM claux_child_requests_v8;
+                DROP TABLE claux_child_requests_v8;
+                PRAGMA user_version=9; COMMIT;",
             )?;
         }
         let mut store = Self {

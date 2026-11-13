@@ -1,4 +1,4 @@
-//! Deny-only worker gate transport. The supervisor supplies parent identity;
+//! Worker gate transport. The supervisor supplies parent identity;
 //! no authority or agent identity is accepted from a worker message.
 use crate::{claux_gate, store::Store};
 use anyhow::{ensure, Result};
@@ -25,6 +25,16 @@ struct Response {
 /// Handle one connected worker request using supervisor-owned parent identity.
 /// The caller must enforce connection and process limits and own the listener.
 pub fn handle(store: &mut Store, agent: &str, parent: &str, stream: UnixStream) -> Result<()> {
+    handle_with_workspace(store, agent, parent, None, stream)
+}
+
+fn handle_with_workspace(
+    store: &mut Store,
+    agent: &str,
+    parent: &str,
+    workspace: Option<&std::fs::File>,
+    stream: UnixStream,
+) -> Result<()> {
     let mut reader = stream.try_clone()?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let deadline = Instant::now() + TIMEOUT;
@@ -41,7 +51,7 @@ pub fn handle(store: &mut Store, agent: &str, parent: &str, stream: UnixStream) 
         input.extend_from_slice(&chunk[..count]);
         ensure!(input.len() as u64 <= MAX_REQUEST, "request too large");
     }
-    claux_gate::journal_denial(store, agent, parent, input.as_slice(), stream)
+    claux_gate::journal_decision(store, agent, parent, workspace, input.as_slice(), stream)
 }
 
 /// Supervisor-owned listener for a single fixed parent action. Connections,
@@ -53,6 +63,7 @@ pub struct ManagedListener {
     agent: String,
     parent: String,
     remaining: usize,
+    workspace: Option<std::fs::File>,
 }
 
 impl ManagedListener {
@@ -78,7 +89,14 @@ impl ManagedListener {
             agent: agent.into(),
             parent: parent.into(),
             remaining: max_connections,
+            workspace: None,
         })
+    }
+
+    /// Bind the exact directory already pinned by the supervisor's sandbox.
+    pub fn with_workspace(mut self, workspace: std::fs::File) -> Self {
+        self.workspace = Some(workspace);
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -97,7 +115,13 @@ impl ManagedListener {
             Err(e) => return Err(e.into()),
         };
         self.remaining -= 1;
-        handle(store, &self.agent, &self.parent, stream)?;
+        handle_with_workspace(
+            store,
+            &self.agent,
+            &self.parent,
+            self.workspace.as_ref(),
+            stream,
+        )?;
         Ok(true)
     }
 }
@@ -110,11 +134,26 @@ pub fn forward<R: Read, W: Write>(path: &Path, reader: R, mut writer: W) -> Resu
     forward_connected(stream, reader, &mut writer)
 }
 
+/// The launcher alone opts into receiving scoped Read approvals.
+pub fn forward_read<R: Read, W: Write>(path: &Path, reader: R, writer: W) -> Result<()> {
+    ensure!(path.is_absolute(), "socket path must be absolute");
+    forward_connected_policy(UnixStream::connect(path)?, reader, writer, true)
+}
+
 /// Forward through an established channel using the same validation rules.
 pub fn forward_connected<R: Read, W: Write>(
+    stream: UnixStream,
+    reader: R,
+    writer: W,
+) -> Result<()> {
+    forward_connected_policy(stream, reader, writer, false)
+}
+
+fn forward_connected_policy<R: Read, W: Write>(
     mut stream: UnixStream,
     reader: R,
     mut writer: W,
+    allow_read: bool,
 ) -> Result<()> {
     let mut input = Vec::new();
     reader.take(MAX_REQUEST + 1).read_to_end(&mut input)?;
@@ -127,8 +166,14 @@ pub fn forward_connected<R: Read, W: Write>(
     stream.take(MAX_RESPONSE + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_RESPONSE, "response too large");
     let response: Response = serde_json::from_slice(&bytes)?;
+    let allowed = allow_read
+        && response.decision == "allow"
+        && request.tool == "Read"
+        && request.read_only
+        && request.proposed_decision != "deny"
+        && request.cwd == "/workspace";
     ensure!(
-        response.request_id == request.request_id && response.decision == "deny",
+        response.request_id == request.request_id && (response.decision == "deny" || allowed),
         "invalid gate response"
     );
     writer.write_all(&bytes)?;
