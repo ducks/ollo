@@ -350,6 +350,31 @@ async fn drives_approved_actions_and_preserves_review_boundary() {
 }
 
 #[tokio::test]
+async fn model_can_discover_a_workspace_with_approved_listing() {
+    let (_root, mut store, agent) = setup(4);
+    store.grant(&agent, ollo::workspace::LIST_TOOL).unwrap();
+    let mut model = Script::new(vec![
+        tool("workspace_list", json!({"path":"."}), "list"),
+        final_reply(),
+    ]);
+    let first = supervisor::run(&mut store, &agent, &mut model, options())
+        .await
+        .unwrap();
+    assert_eq!(first.reason, "approval_required");
+    let action = first.action_id.unwrap();
+    assert_eq!(store.actions(&agent).unwrap()[0]["tool"], "workspace.list");
+    approve(&mut store, &agent, &action);
+    let second = supervisor::run(&mut store, &agent, &mut model, options())
+        .await
+        .unwrap();
+    assert_eq!(second.reason, "review_required");
+    assert!(model.seen[1].last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .contains("products.txt"));
+}
+
+#[tokio::test]
 async fn waits_for_external_approval_without_extra_model_calls() {
     let (root, mut store, agent) = setup(3);
     let mut model = Script::new(vec![

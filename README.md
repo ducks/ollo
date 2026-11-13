@@ -58,6 +58,8 @@ The `workspace.read` tool reads at most 8 KiB of UTF-8 from a regular file in th
 
 The `workspace.write_new` tool creates a new file of at most 8 KiB and never replaces an existing path. Grant `workspace.write_new`, use `workspace-write-new-request`, approve its exact action, then use `workspace-write-new-execute`. Content is included in the action journal and can appear in shell history or process arguments if passed on the command line. A successful result records the file's byte count and SHA-256. An error after dispatch is treated as an unknown outcome: inspect the destination and the workspace's `.ollo-write-ACTION_ID` staging file before reconciling. A crash can leave that staging file behind. Hard linking and directory synchronization must be supported by the workspace filesystem; unsupported or cross-filesystem destinations fail conservatively.
 
+The separate `workspace.list` grant lets an agent request a nonrecursive listing of a directory (`.` means the workspace root), subject to exact approval. Listings contain names and types, at most 128 entries and 32 KiB of serialized entry data; `truncated` indicates incomplete results. Names are sorted after the bounded scan, so a truncated listing is not a stable page. Non-UTF-8 names cause the listing to fail.
+
 These are mediated filesystem operations, not process or network isolation. They assume no hostile concurrent process can mutate the workspace; Ollo does not yet enforce this with an OS sandbox. Filesystem operations can block on an unhealthy filesystem; there is no enforced I/O timeout. Arbitrary commands and overwriting existing files remain unavailable.
 
 ## Local capability experiment

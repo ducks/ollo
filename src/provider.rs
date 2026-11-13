@@ -1,5 +1,5 @@
 //! Narrow OpenAI-compatible chat adapter. Provider data is never policy.
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use reqwest::{redirect::Policy, Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -7,6 +7,107 @@ use std::time::Duration;
 
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REQUEST_BYTES: usize = 512 * 1024;
+
+/// Safe diagnostic only; it does not establish whether a request took effect.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FailureDiagnostic {
+    Timeout,
+    Transport,
+    Http {
+        status: u16,
+    },
+    ResponseInterrupted,
+    ResponseTooLarge,
+    InvalidResponse {
+        issue: ResponseIssue,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        finish_reason: Option<SafeFinishReason>,
+    },
+    Other,
+}
+
+impl std::fmt::Display for FailureDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "provider failure: {self:?}")
+    }
+}
+impl std::error::Error for FailureDiagnostic {}
+
+/// Fixed parser categories, never provider-supplied content.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseIssue {
+    InvalidJson,
+    MissingChoices,
+    MissingMessage,
+    InvalidToolCalls,
+    UnsupportedToolType,
+    MissingToolId,
+    MissingFunction,
+    MissingToolName,
+    MissingArguments,
+    InvalidCallSize,
+    InvalidArguments,
+    ArgumentsNotObject,
+    DuplicateCallId,
+    MissingContent,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafeFinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    ContentFilter,
+    Other,
+}
+
+fn safe_finish_reason(value: &Value) -> Option<SafeFinishReason> {
+    let reason = value
+        .get("choices")?
+        .as_array()?
+        .first()?
+        .get("finish_reason")?
+        .as_str()?;
+    Some(match reason {
+        "stop" => SafeFinishReason::Stop,
+        "length" => SafeFinishReason::Length,
+        "tool_calls" => SafeFinishReason::ToolCalls,
+        "content_filter" => SafeFinishReason::ContentFilter,
+        _ => SafeFinishReason::Other,
+    })
+}
+
+fn response_issue(error: &anyhow::Error) -> ResponseIssue {
+    // Match only static outer error labels from parse_response; never persist
+    // arbitrary parser errors, provider text, or underlying serde messages.
+    match error.to_string().as_str() {
+        "provider returned no choices" => ResponseIssue::MissingChoices,
+        "provider returned no message" => ResponseIssue::MissingMessage,
+        "invalid tool_calls" => ResponseIssue::InvalidToolCalls,
+        "unsupported provider tool call" => ResponseIssue::UnsupportedToolType,
+        "tool call missing id" => ResponseIssue::MissingToolId,
+        "tool call missing function" => ResponseIssue::MissingFunction,
+        "tool call missing name" => ResponseIssue::MissingToolName,
+        "tool call missing arguments" => ResponseIssue::MissingArguments,
+        "invalid tool call size" => ResponseIssue::InvalidCallSize,
+        "invalid tool call arguments" => ResponseIssue::InvalidArguments,
+        "tool call arguments must be an object" => ResponseIssue::ArgumentsNotObject,
+        "duplicate tool call id" => ResponseIssue::DuplicateCallId,
+        "provider response has neither content nor tool calls" => ResponseIssue::MissingContent,
+        _ => ResponseIssue::Other,
+    }
+}
+
+pub fn failure_diagnostic(error: &anyhow::Error) -> FailureDiagnostic {
+    error
+        .downcast_ref::<FailureDiagnostic>()
+        .copied()
+        .unwrap_or(FailureDiagnostic::Other)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProviderConfig {
@@ -115,24 +216,44 @@ pub async fn complete(
         builder = builder.bearer_auth(key);
     }
     // reqwest errors may include URLs. The endpoint is validated to exclude secrets.
-    let mut response = builder.send().await.context("provider request failed")?;
+    let mut response = builder.send().await.map_err(|error| {
+        if error.is_timeout() {
+            FailureDiagnostic::Timeout
+        } else {
+            FailureDiagnostic::Transport
+        }
+    })?;
     if !response.status().is_success() {
-        bail!("provider returned HTTP {}", response.status().as_u16());
+        return Err(FailureDiagnostic::Http {
+            status: response.status().as_u16(),
+        }
+        .into());
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .context("provider response interrupted")?
-    {
-        ensure!(
-            bytes.len().saturating_add(chunk.len()) <= MAX_RESPONSE_BYTES,
-            "provider response exceeds size limit"
-        );
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        if error.is_timeout() {
+            FailureDiagnostic::Timeout
+        } else {
+            FailureDiagnostic::ResponseInterrupted
+        }
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(FailureDiagnostic::ResponseTooLarge.into());
+        }
         bytes.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&bytes).context("provider returned invalid JSON")?;
-    parse_response(&value)
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|_| FailureDiagnostic::InvalidResponse {
+            issue: ResponseIssue::InvalidJson,
+            finish_reason: None,
+        })?;
+    parse_response(&value).map_err(|error| {
+        FailureDiagnostic::InvalidResponse {
+            issue: response_issue(&error),
+            finish_reason: safe_finish_reason(&value),
+        }
+        .into()
+    })
 }
 
 pub fn parse_response(value: &Value) -> Result<ModelReply> {

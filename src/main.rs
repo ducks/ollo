@@ -90,6 +90,17 @@ enum Command {
     PinWorkspace {
         agent: String,
     },
+    /// Propose an approval-gated, bounded workspace directory listing.
+    WorkspaceListRequest {
+        agent: String,
+        #[arg(long)]
+        path: String,
+    },
+    /// Execute a granted and approved workspace directory listing.
+    WorkspaceListExecute {
+        agent: String,
+        action: String,
+    },
     /// Propose an approval-gated, bounded workspace file read.
     WorkspaceReadRequest {
         agent: String,
@@ -526,6 +537,12 @@ async fn main() -> Result<()> {
         Command::WorkspaceReadRequest { agent, path } => {
             json!({"action_id":store.request_workspace_read(&agent,&path)?})
         }
+        Command::WorkspaceListRequest { agent, path } => {
+            json!({"action_id":store.request_workspace_list(&agent,&path)?})
+        }
+        Command::WorkspaceListExecute { agent, action } => {
+            serde_json::to_value(store.execute_workspace_list(&agent, &action)?)?
+        }
         Command::WorkspaceReadExecute { agent, action } => {
             serde_json::to_value(store.execute_workspace_read(&agent, &action)?)?
         }
@@ -639,7 +656,11 @@ async fn main() -> Result<()> {
                     json!({"call_id":call,"reply":reply})
                 }
                 Err(error) => {
-                    store.mark_model_call_uncertain(&agent, &call)?;
+                    store.mark_model_call_uncertain_with_diagnostic(
+                        &agent,
+                        &call,
+                        provider::failure_diagnostic(&error),
+                    )?;
                     return Err(error.context(format!(
                         "model call {call} outcome is uncertain; reconcile before continuing"
                     )));

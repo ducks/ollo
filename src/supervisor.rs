@@ -3,7 +3,7 @@ use crate::{
     agent,
     provider::{self, ModelReply, ProviderConfig},
     store::{DispatchPaused, Store},
-    workspace::{READ_TOOL, WRITE_NEW_TOOL},
+    workspace::{LIST_TOOL, READ_TOOL, WRITE_NEW_TOOL},
 };
 use anyhow::{ensure, Result};
 use serde::Serialize;
@@ -197,8 +197,12 @@ pub async fn run<M: ModelDriver>(
                             return Err(error);
                         }
                     }
-                    Err(_) => {
-                        store.mark_model_call_uncertain(agent_id, &call)?;
+                    Err(error) => {
+                        store.mark_model_call_uncertain_with_diagnostic(
+                            agent_id,
+                            &call,
+                            provider::failure_diagnostic(&error),
+                        )?;
                         return Ok(report(
                             agent_id,
                             "needs_reconciliation".into(),
@@ -229,6 +233,7 @@ pub async fn run<M: ModelDriver>(
                 }
                 let tool = approved[0]["tool"].as_str().expect("journal action tool");
                 let result = match tool {
+                    LIST_TOOL => store.execute_workspace_list(agent_id, &action).map(|_| ()),
                     READ_TOOL => store.execute_workspace_read(agent_id, &action).map(|_| ()),
                     WRITE_NEW_TOOL => store
                         .execute_workspace_write_new(agent_id, &action)

@@ -1035,6 +1035,19 @@ impl Store {
     }
 
     pub fn mark_model_call_uncertain(&mut self, agent: &str, call: &str) -> Result<()> {
+        self.mark_model_call_uncertain_with_diagnostic(
+            agent,
+            call,
+            crate::provider::FailureDiagnostic::Other,
+        )
+    }
+
+    pub fn mark_model_call_uncertain_with_diagnostic(
+        &mut self,
+        agent: &str,
+        call: &str,
+        diagnostic: crate::provider::FailureDiagnostic,
+    ) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1048,7 +1061,7 @@ impl Store {
             &tx,
             agent,
             "model_call_outcome_unknown",
-            json!({"call_id":call}),
+            json!({"call_id":call,"diagnostic":diagnostic}),
         )?;
         tx.commit()?;
         Ok(())
