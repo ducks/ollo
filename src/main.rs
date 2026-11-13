@@ -656,7 +656,11 @@ async fn main() -> Result<()> {
                     json!({"call_id":call,"reply":reply})
                 }
                 Err(error) => {
-                    store.mark_model_call_uncertain(&agent, &call)?;
+                    store.mark_model_call_uncertain_with_diagnostic(
+                        &agent,
+                        &call,
+                        provider::failure_diagnostic(&error),
+                    )?;
                     return Err(error.context(format!(
                         "model call {call} outcome is uncertain; reconcile before continuing"
                     )));

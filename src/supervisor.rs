@@ -197,8 +197,12 @@ pub async fn run<M: ModelDriver>(
                             return Err(error);
                         }
                     }
-                    Err(_) => {
-                        store.mark_model_call_uncertain(agent_id, &call)?;
+                    Err(error) => {
+                        store.mark_model_call_uncertain_with_diagnostic(
+                            agent_id,
+                            &call,
+                            provider::failure_diagnostic(&error),
+                        )?;
                         return Ok(report(
                             agent_id,
                             "needs_reconciliation".into(),

@@ -107,7 +107,9 @@ def main():
                     break
                 elif state == 'needs_reconciliation':
                     calls = cli('observe', 'calls', agent)
-                    raise RuntimeError('agent needs reconciliation; call statuses: ' + ', '.join(call['status'] for call in calls))
+                    events = cli('observe', 'logs', agent)
+                    failures = [event['data'].get('diagnostic') for event in events if event['kind'] == 'model_call_outcome_unknown']
+                    raise RuntimeError('agent needs reconciliation; call statuses: ' + ', '.join(call['status'] for call in calls) + '; diagnostics: ' + json.dumps(failures))
                 time.sleep(0.15)
             else:
                 raise TimeoutError('agent did not finish')
