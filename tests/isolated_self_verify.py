@@ -30,6 +30,7 @@ def main():
     if sys.platform != 'linux':
         raise SystemExit('SKIP: requires Linux and Bubblewrap')
     source = Path(__file__).resolve().parents[1]
+    source_provider_before = (source / 'src/provider.rs').read_bytes()
     rustc = Path(subprocess.run(['rustup', 'which', 'rustc'], capture_output=True, text=True, check=True).stdout.strip()).resolve(strict=True)
     toolchain = rustc.parent.parent
     cargo_home = Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')).resolve(strict=True)
@@ -87,9 +88,31 @@ def main():
         summary = re.search(r'test result: ok\. (\d+) passed; 0 failed;', result.stdout)
         if summary is None or int(summary.group(1)) == 0:
             raise RuntimeError('test process exited without any passing tests')
+        negative_control = None
+        if args.scenario == 'rust-test':
+            # Fixed mutation only: verify that the proposed test detects an
+            # implementation that incorrectly accepts a response without choices.
+            provider = checkout / 'src/provider.rs'
+            provider_source = provider.read_text()
+            marker = 'pub fn parse_response(value: &Value) -> Result<ModelReply> {\n'
+            if provider_source.count(marker) != 1:
+                raise RuntimeError('cannot safely apply fixed negative-control mutation')
+            mutation = ('    if value.get("choices").is_none() {\n'
+                        '        return Ok(ModelReply { model: None, content: Some("mutant".into()), '
+                        'tool_calls: vec![], finish_reason: Some("stop".into()), usage: None });\n'
+                        '    }\n')
+            provider.write_text(provider_source.replace(marker, marker + mutation, 1))
+            mutant = subprocess.run(command, capture_output=True, text=True, timeout=300)
+            if (mutant.returncode != 101 or
+                    'test rejects_response_without_choices ... FAILED' not in mutant.stdout or
+                    'test result: FAILED. 0 passed; 1 failed;' not in mutant.stdout):
+                raise RuntimeError('negative control did not fail the expected test: ' + mutant.stderr[-2000:])
+            negative_control = {'status':'detected', 'test':'rejects_response_without_choices', 'exit_code':mutant.returncode}
         if (source / 'Cargo.toml').read_bytes() != original:
             raise RuntimeError('source manifest changed during verification')
-        print(json.dumps({'status':'passed', 'scenario':args.scenario, 'checks':['exact fixture patch', 'network-isolated Bubblewrap', f'cargo test --offline --locked --test {test_target}', 'source manifest unchanged'], 'tests_passed':int(summary.group(1)), 'fixture_code_executed':args.scenario == 'rust-test', 'unreviewed_code_executed':False}))
+        if (source / 'src/provider.rs').read_bytes() != source_provider_before:
+            raise RuntimeError('source provider changed during verification')
+        print(json.dumps({'status':'passed', 'scenario':args.scenario, 'checks':['exact fixture patch', 'network-isolated Bubblewrap', f'cargo test --offline --locked --test {test_target}', 'source files unchanged'], 'tests_passed':int(summary.group(1)), 'negative_control':negative_control, 'fixture_code_executed':args.scenario == 'rust-test', 'unreviewed_code_executed':False}))
 
 
 if __name__ == '__main__':
