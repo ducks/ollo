@@ -1,4 +1,4 @@
-//! Deny-only fail-safe for Claux `--permission-gate`.
+//! Fail-closed Claux gate; bounded reads require explicit supervisor opt-in.
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
@@ -9,6 +9,14 @@ fn main() -> std::process::ExitCode {
             std::io::stdin().lock(),
             std::io::stdout().lock(),
         ),
+        #[cfg(unix)]
+        [flag, path, read] if flag == "--socket" && read == "--allow-read" => {
+            ollo::claux_ipc::forward_read(
+                std::path::Path::new(path),
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+            )
+        }
         _ => Err(anyhow::anyhow!("invalid arguments")),
     };
     match result {

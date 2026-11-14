@@ -1,8 +1,5 @@
-//! Parser and deny-only response for Claux's required permission gate.
-//!
-//! This adapter deliberately cannot approve actions. A future approval bridge
-//! must bind a durable Ollo child action and authority to the request before
-//! it may ever return allow.
+//! Parser and supervised decisions for Claux's required permission gate.
+//! Standalone operation remains deny-only.
 use crate::store::event;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -127,6 +124,19 @@ pub fn journal_denial<R: Read, W: Write>(
     agent: &str,
     parent: &str,
     reader: R,
+    writer: W,
+) -> Result<()> {
+    journal_decision(store, agent, parent, None, reader, writer)
+}
+
+/// Allow decisions are possible only with a supervisor-owned workspace handle
+/// and the separately granted, explicitly approved read policy.
+pub fn journal_decision<R: Read, W: Write>(
+    store: &mut crate::store::Store,
+    agent: &str,
+    parent: &str,
+    workspace: Option<&std::fs::File>,
+    reader: R,
     mut writer: W,
 ) -> Result<()> {
     let mut input = Vec::new();
@@ -134,12 +144,12 @@ pub fn journal_denial<R: Read, W: Write>(
         .take((MAX_REQUEST + 1) as u64)
         .read_to_end(&mut input)?;
     let request = parse(&input)?;
-    store.record_claux_denial(agent, parent, &input)?;
+    let allowed = store.record_claux_decision(agent, parent, workspace, &request)?;
     serde_json::to_writer(
         &mut writer,
         &GateResponse {
             request_id: &request.request_id,
-            decision: "deny",
+            decision: if allowed { "allow" } else { "deny" },
         },
     )?;
     writer.write_all(b"\n")?;
@@ -150,21 +160,32 @@ pub fn journal_denial<R: Read, W: Write>(
 // Adapter-owned persistence methods use Ollo's existing journal connection;
 // the Claux request schema and identity remain in this module.
 impl crate::store::Store {
-    /// Journal a denial beneath a running Claux worker action. This does not
-    /// dispatch a worker, grant authority, or persist the tool input.
+    /// Record a denial without an authorized workspace handle.
     pub fn record_claux_denial(
         &mut self,
         agent: &str,
         parent: &str,
         input: &[u8],
     ) -> Result<String> {
-        let request = crate::claux_gate::parse(input)?;
+        let request = parse(input)?;
+        self.record_claux_decision(agent, parent, None, &request)?;
+        let revision = self.inspect(agent)?.policy_revision;
+        request_binding(&request, agent, parent, revision)
+    }
+
+    fn record_claux_decision(
+        &mut self,
+        agent: &str,
+        parent: &str,
+        workspace: Option<&std::fs::File>,
+        request: &GateRequest,
+    ) -> Result<bool> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (revision, current, status, state, tool): (i64, i64, String, String, String) = tx.query_row(
-            "SELECT a.policy_revision,g.policy_revision,a.status,g.state,a.tool FROM actions a JOIN agents g ON a.agent_id=g.id WHERE a.id=?1 AND g.id=?2",
-            params![parent, agent], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+        let (revision,current,status,state,tool,args,device,inode):(i64,i64,String,String,String,String,Option<String>,Option<String>) = tx.query_row(
+            "SELECT a.policy_revision,g.policy_revision,a.status,g.state,a.tool,a.args,g.workspace_device,g.workspace_inode FROM actions a JOIN agents g ON a.agent_id=g.id WHERE a.id=?1 AND g.id=?2",
+            params![parent,agent], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)),
         ).context("parent action not found")?;
         ensure!(
             status == "started"
@@ -173,27 +194,55 @@ impl crate::store::Store {
                 && tool == "claux.worker",
             "parent is not an active Claux worker"
         );
-        let binding = crate::claux_gate::request_binding(&request, agent, parent, revision)?;
-        let existing: Option<String> = tx.query_row(
-            "SELECT binding FROM claux_child_requests WHERE parent_action_id=?1 AND request_id=?2",
-            params![parent, request.request_id], |r| r.get(0),
-        ).optional()?;
-        if let Some(previous) = existing {
+        let binding = request_binding(request, agent, parent, revision)?;
+        let existing:Option<(String,String)>=tx.query_row("SELECT binding,decision FROM claux_child_requests WHERE parent_action_id=?1 AND request_id=?2",params![parent,request.request_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((previous, decision)) = existing {
             ensure!(
                 previous == binding,
                 "request ID reused with different contents"
             );
-        } else {
-            tx.execute("INSERT INTO claux_child_requests(parent_action_id,request_id,agent_id,policy_revision,tool,binding,decision) VALUES(?1,?2,?3,?4,?5,?6,'denied')", params![parent,request.request_id,agent,revision,request.tool,binding])?;
-            event(
-                &tx,
-                agent,
-                "claux_child_denied",
-                json!({"parent_action_id":parent,"request_id":request.request_id,"tool":request.tool,"binding":binding}),
-            )?;
+            ensure!(
+                decision == "denied",
+                "an allowed request cannot be replayed"
+            );
+            tx.commit()?;
+            return Ok(false);
         }
+        let args: Value = serde_json::from_str(&args)?;
+        let granted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM capabilities WHERE agent_id=?1 AND tool='workspace.read')",
+            [agent],
+            |r| r.get(0),
+        )?;
+        #[cfg(target_os = "linux")]
+        let allowed = match (workspace, device.as_deref(), inode.as_deref()) {
+            (Some(workspace), Some(device), Some(inode))
+                if granted
+                    && args.get("allow_workspace_read").and_then(Value::as_bool) == Some(true) =>
+            {
+                crate::worker_read::validate(request, workspace, device, inode).is_ok()
+            }
+            _ => false,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let allowed = {
+            let _ = (workspace, device, inode, granted, args);
+            false
+        };
+        let decision = if allowed { "allowed" } else { "denied" };
+        tx.execute("INSERT INTO claux_child_requests(parent_action_id,request_id,agent_id,policy_revision,tool,binding,decision) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![parent,request.request_id,agent,revision,request.tool,binding,decision])?;
+        event(
+            &tx,
+            agent,
+            if allowed {
+                "claux_child_allowed"
+            } else {
+                "claux_child_denied"
+            },
+            json!({"parent_action_id":parent,"request_id":request.request_id,"tool":request.tool,"binding":binding}),
+        )?;
         tx.commit()?;
-        Ok(binding)
+        Ok(allowed)
     }
 
     pub fn claux_children(&self, agent: &str, parent: &str) -> Result<Vec<Value>> {

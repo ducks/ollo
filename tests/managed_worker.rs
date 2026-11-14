@@ -21,6 +21,7 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("work");
     std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("fixture.txt"), "bounded read fixture").unwrap();
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     upstream.set_nonblocking(true).unwrap();
     let endpoint = format!(
@@ -39,10 +40,11 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
                 max_output_tokens: 16384,
                 timeout_seconds: 10,
             },
-            2,
+            3,
         )
         .unwrap();
     store.grant(&agent, "claux.worker").unwrap();
+    store.grant(&agent, "workspace.read").unwrap();
     let spec = LaunchSpec {
         claux_sha256: managed_worker::file_sha256(&claux).unwrap(),
         claux_path: claux,
@@ -54,8 +56,9 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
         memory_bytes: 512 * 1024 * 1024,
         max_processes: 32,
         cpu_quota_us: 100_000,
-        max_model_calls: 2,
-        max_gate_calls: 1,
+        max_model_calls: 3,
+        max_gate_calls: 2,
+        allow_workspace_read: true,
     };
     let parent = store
         .propose(&agent, "claux.worker", serde_json::to_value(&spec).unwrap())
@@ -70,7 +73,7 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
     let provider_thread = std::thread::spawn(move || {
         let mut messages = Vec::new();
         let start = Instant::now();
-        for n in 0..2 {
+        for n in 0..3 {
             let mut stream = loop {
                 match upstream.accept() {
                     Ok((s, _)) => break s,
@@ -103,7 +106,9 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
             reader.read_exact(&mut body).unwrap();
             messages.push(serde_json::from_slice::<Value>(&body).unwrap());
             let chunk = if n == 0 {
-                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"Write","arguments":"{\"file_path\":\"/workspace/no-file\",\"content\":\"fixture\"}"}}]},"finish_reason":"tool_calls"}]})
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"read_fixture","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"/workspace/fixture.txt\"}"}}]},"finish_reason":"tool_calls"}]})
+            } else if n == 1 {
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"write_fixture","type":"function","function":{"name":"Write","arguments":"{\"file_path\":\"/workspace/no-file\",\"content\":\"fixture\"}"}}]},"finish_reason":"tool_calls"}]})
             } else {
                 json!({"choices":[{"index":0,"delta":{"content":"Finished."},"finish_reason":"stop"}]})
             };
@@ -126,16 +131,20 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
     let messages = provider_thread.join().unwrap();
     assert!(messages[1]["messages"]
         .to_string()
+        .contains("bounded read fixture"));
+    assert!(messages[2]["messages"]
+        .to_string()
         .to_lowercase()
         .contains("denied"));
     assert_eq!(result["exit_code"], 0);
     assert_eq!(result["verified"], false);
     assert!(!workspace.join("no-file").exists());
-    assert_eq!(store.model_calls(&agent).unwrap().len(), 2);
-    assert_eq!(
-        store.claux_children(&agent, &parent).unwrap()[0]["tool"],
-        "Write"
-    );
+    assert_eq!(store.model_calls(&agent).unwrap().len(), 3);
+    let children = store.claux_children(&agent, &parent).unwrap();
+    assert_eq!(children[0]["tool"], "Read");
+    assert_eq!(children[0]["decision"], "allowed");
+    assert_eq!(children[1]["tool"], "Write");
+    assert_eq!(children[1]["decision"], "denied");
     assert_eq!(store.actions(&agent).unwrap()[0]["status"], "succeeded");
 
     // A second approved worker is stopped before it can finish. It must not
@@ -203,6 +212,7 @@ fn launcher_requires_exact_approved_action_before_any_sandbox_setup() {
         cpu_quota_us: 50_000,
         max_model_calls: 1,
         max_gate_calls: 1,
+        allow_workspace_read: false,
     };
     let parent = store
         .propose(&agent, "claux.worker", serde_json::to_value(&spec).unwrap())
@@ -243,6 +253,7 @@ fn cli_can_propose_a_worker_without_launching_it() {
         cpu_quota_us: 50_000,
         max_model_calls: 1,
         max_gate_calls: 1,
+        allow_workspace_read: false,
     };
     let path = root.path().join("spec.json");
     std::fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
@@ -265,4 +276,53 @@ fn cli_can_propose_a_worker_without_launching_it() {
         store.actions(&agent).unwrap()[0]["status"],
         "approval_pending"
     );
+}
+
+#[test]
+fn old_worker_specs_default_to_denying_reads() {
+    let value = json!({"claux_path":"/claux","claux_sha256":"0".repeat(64),"gate_path":"/gate","gate_sha256":"0".repeat(64),"cgroup_parent":"/cgroup","prompt":"fixture","timeout_seconds":10,"memory_bytes":67108864,"max_processes":8,"cpu_quota_us":50000,"max_model_calls":1,"max_gate_calls":1});
+    let spec: LaunchSpec = serde_json::from_value(value.clone()).unwrap();
+    assert!(!spec.allow_workspace_read);
+    assert_eq!(serde_json::to_value(spec).unwrap(), value);
+}
+
+#[test]
+fn read_enabled_worker_requires_separate_grant_before_launch() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut store = Store::open(&root.path().join("db")).unwrap();
+    let agent = store.create_agent("fixture", &workspace).unwrap();
+    store.grant(&agent, "claux.worker").unwrap();
+    let spec = LaunchSpec {
+        claux_path: "/missing".into(),
+        claux_sha256: "0".repeat(64),
+        gate_path: "/missing".into(),
+        gate_sha256: "0".repeat(64),
+        cgroup_parent: "/missing".into(),
+        prompt: "fixture".into(),
+        timeout_seconds: 10,
+        memory_bytes: 67108864,
+        max_processes: 8,
+        cpu_quota_us: 50000,
+        max_model_calls: 1,
+        max_gate_calls: 1,
+        allow_workspace_read: true,
+    };
+    let action = store
+        .propose(&agent, "claux.worker", serde_json::to_value(&spec).unwrap())
+        .unwrap();
+    let hash = store.actions(&agent).unwrap()[0]["action_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store
+        .decide(&agent, &action, &hash, true, i64::MAX)
+        .unwrap();
+    let error = match managed_worker::start(&mut store, &agent, &action, &spec) {
+        Ok(_) => panic!("unexpected worker"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("workspace.read"));
+    assert_eq!(store.actions(&agent).unwrap()[0]["status"], "approved");
 }

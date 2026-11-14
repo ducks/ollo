@@ -60,6 +60,7 @@ fn supervisor_kill_stops_worker_and_requires_reconciliation() {
         cpu_quota_us: 100_000,
         max_model_calls: 1,
         max_gate_calls: 1,
+        allow_workspace_read: false,
     };
     std::fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
     let mut store = Store::open(&db).unwrap();

@@ -169,3 +169,40 @@ fn real_claux_gate_denial_is_journaled() {
     drop(listener);
     assert!(!socket.exists());
 }
+
+#[test]
+#[ignore = "requires Unix socket operations"]
+fn read_opt_in_never_accepts_allow_for_other_tools() {
+    use std::os::unix::net::UnixListener;
+    for (tool, cwd, expected) in [
+        ("Read", "/workspace", true),
+        ("Write", "/workspace", false),
+        ("Read", "/tmp", false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("gate.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let req = json!({"schema_version":1,"request_id":uuid::Uuid::new_v4().to_string(),"tool":tool,"input":{"file_path":"/workspace/a"},"cwd":cwd,"read_only":true,"proposed_decision":"allow"});
+        let id = req["request_id"].as_str().unwrap().to_owned();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut input = Vec::new();
+            stream.read_to_end(&mut input).unwrap();
+            stream
+                .write_all(
+                    json!({"request_id":id,"decision":"allow"})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .unwrap();
+        });
+        let mut out = Vec::new();
+        let bytes = serde_json::to_vec(&req).unwrap();
+        let result = claux_ipc::forward_read(&path, bytes.as_slice(), &mut out);
+        thread.join().unwrap();
+        assert_eq!(result.is_ok(), expected, "{tool} {cwd}");
+        if !expected {
+            assert!(out.is_empty());
+        }
+    }
+}

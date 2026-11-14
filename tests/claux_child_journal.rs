@@ -114,7 +114,7 @@ fn version_seven_database_migrates_without_losing_agents() {
             .unwrap()
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        9
+        10
     );
 }
 
@@ -194,4 +194,81 @@ fn supervisor_bridge_commits_before_reply_and_retries_only_the_same_request() {
     )
     .is_err());
     assert!(output.is_empty());
+}
+
+#[test]
+fn version_eight_denials_survive_decision_schema_migration() {
+    let root = tempfile::tempdir().unwrap();
+    let ws = root.path().join("ws");
+    std::fs::create_dir(&ws).unwrap();
+    let db = root.path().join("db");
+    let mut store = Store::open(&db).unwrap();
+    let agent = store.create_agent("fixture", &ws).unwrap();
+    store.grant(&agent, "claux.worker").unwrap();
+    let parent = store.propose(&agent, "claux.worker", json!({})).unwrap();
+    let hash = store.actions(&agent).unwrap()[0]["action_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store
+        .decide(&agent, &parent, &hash, true, i64::MAX)
+        .unwrap();
+    store.claim_action(&agent, &parent).unwrap();
+    store
+        .record_claux_denial(&agent, &parent, &serde_json::to_vec(&request()).unwrap())
+        .unwrap();
+    let before = store.claux_children(&agent, &parent).unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("DROP TABLE agent_pauses; ALTER TABLE claux_child_requests RENAME TO newer; CREATE TABLE claux_child_requests(parent_action_id TEXT NOT NULL REFERENCES actions(id),request_id TEXT NOT NULL,agent_id TEXT NOT NULL REFERENCES agents(id),policy_revision INTEGER NOT NULL,tool TEXT NOT NULL,binding TEXT NOT NULL,decision TEXT NOT NULL CHECK(decision='denied'),created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(parent_action_id,request_id)); INSERT INTO claux_child_requests SELECT * FROM newer; DROP TABLE newer; PRAGMA user_version=8;").unwrap();
+    drop(conn);
+    let store = Store::open(&db).unwrap();
+    assert_eq!(store.claux_children(&agent, &parent).unwrap(), before);
+    assert_eq!(store.inspect(&agent).unwrap().state, "needs_reconciliation");
+}
+
+#[test]
+fn both_version_nine_schemas_migrate_without_losing_data() {
+    for worker_schema in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let db = root.path().join("db");
+        let mut store = Store::open(&db).unwrap();
+        let agent = store.create_agent("fixture", &ws).unwrap();
+        let action = store.propose(&agent, "claux.worker", json!({})).unwrap();
+        if !worker_schema {
+            store.set_dispatch_paused(&agent, true).unwrap();
+        }
+        drop(store);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        if worker_schema {
+            conn.execute_batch("DROP TABLE agent_pauses; PRAGMA user_version=9;")
+                .unwrap();
+        } else {
+            conn.execute_batch("ALTER TABLE claux_child_requests RENAME TO newer; CREATE TABLE claux_child_requests(parent_action_id TEXT NOT NULL REFERENCES actions(id),request_id TEXT NOT NULL,agent_id TEXT NOT NULL REFERENCES agents(id),policy_revision INTEGER NOT NULL,tool TEXT NOT NULL,binding TEXT NOT NULL,decision TEXT NOT NULL CHECK(decision='denied'),created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(parent_action_id,request_id)); DROP TABLE newer; PRAGMA user_version=9;").unwrap();
+        }
+        let decision = if worker_schema { "allowed" } else { "denied" };
+        conn.execute("INSERT INTO claux_child_requests(parent_action_id,request_id,agent_id,policy_revision,tool,binding,decision) VALUES(?1,'request',?2,1,'Read','binding',?3)", rusqlite::params![action, agent, decision]).unwrap();
+        drop(conn);
+        let store = Store::open(&db).unwrap();
+        assert_eq!(
+            store.inspect(&agent).unwrap().dispatch_paused,
+            !worker_schema
+        );
+        drop(store);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let retained: String = conn
+            .query_row(
+                "SELECT decision FROM claux_child_requests WHERE request_id='request'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, decision);
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 10);
+    }
 }
