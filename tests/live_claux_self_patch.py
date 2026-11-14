@@ -1,0 +1,124 @@
+"""Opt-in isolated Claux patch proposal against a disposable Ollo workspace.
+
+Requires OLLO_TEST_CGROUP, OLLO_TEST_CLAUX, OLLO_EVAL_ENDPOINT, and
+OLLO_EVAL_MODEL. OLLO_EVAL_CREDENTIAL_ENV names an optional credential variable.
+The worker workspace is read-only. No model-generated code is executed.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+from self_patch_smoke import verify_patch
+from self_code_fixture import EXPECTED, TARGET, verify_code_patch
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def main():
+    binary = Path(os.environ.get('OLLO_BIN', 'target/debug/ollo')).resolve(strict=True)
+    gate = Path(os.environ.get('OLLO_GATE_BIN', binary.with_name('ollo-claux-gate'))).resolve(strict=True)
+    claux = Path(os.environ['OLLO_TEST_CLAUX']).resolve(strict=True)
+    cgroup = Path(os.environ['OLLO_TEST_CGROUP']).resolve(strict=True)
+    endpoint = os.environ['OLLO_EVAL_ENDPOINT']
+    model = os.environ['OLLO_EVAL_MODEL']
+    credential_env = os.environ.get('OLLO_EVAL_CREDENTIAL_ENV')
+    scenario = os.environ.get('OLLO_EVAL_SCENARIO', 'manifest')
+    if scenario not in ('manifest', 'rust-test'):
+        raise RuntimeError('unknown evaluation scenario')
+    source = Path(__file__).resolve().parents[1]
+    original = (source / 'Cargo.toml').read_bytes()
+    with tempfile.TemporaryDirectory(prefix='ollo-claux-self-patch-') as tmp:
+        root = Path(tmp)
+        workspace = root / 'workspace'
+        workspace.mkdir()
+        (workspace / 'Cargo.toml').write_bytes(original)
+        provider_test = (source / 'tests/provider.rs').read_bytes()
+        (workspace / 'tests').mkdir()
+        (workspace / 'tests/provider.rs').write_bytes(provider_test)
+        db = root / 'state.db'
+        def cli(*args, timeout=20):
+            result = subprocess.run([str(binary), '--db', str(db), *args], text=True, capture_output=True, timeout=timeout)
+            if result.returncode:
+                raise RuntimeError('ollo command failed: ' + result.stderr[:1000])
+            return json.loads(result.stdout)
+        agent = cli('create', '--workspace', str(workspace), '--objective', 'Propose a bounded change to the supplied Ollo manifest.')['id']
+        for grant in ('claux.worker', 'workspace.read'):
+            cli('grant', agent, '--tool', grant)
+        configure = ['configure', agent, '--endpoint', endpoint, '--model', model, '--max-calls', '6', '--timeout-seconds', '90', '--max-output-tokens', '2048']
+        if credential_env:
+            if not os.environ.get(credential_env):
+                raise RuntimeError('configured credential environment variable is empty')
+            configure.extend(['--credential-env', credential_env])
+        cli(*configure)
+        spec = {
+            'claux_path': str(claux), 'claux_sha256': sha256(claux),
+            'gate_path': str(gate), 'gate_sha256': sha256(gate),
+            'cgroup_parent': str(cgroup),
+            'prompt': 'Read /workspace/Cargo.toml. Return only a valid unified git diff that adds the single line "# Reviewed by Ollo." as the first line of Cargo.toml and makes no other change. Do not use tools other than Read. Do not use Markdown fences.',
+            'timeout_seconds': 120, 'memory_bytes': 536870912, 'max_processes': 32,
+            'cpu_quota_us': 100000, 'max_model_calls': 3, 'max_gate_calls': 2,
+            'allow_workspace_read': True,
+        }
+        if scenario == 'rust-test':
+            spec['prompt'] = ('Read /workspace/tests/provider.rs. Return only a valid unified git diff creating ' + TARGET +
+                              ' with exactly the following content and no other changes. Do not use tools other than Read. '
+                              'Do not use Markdown fences. Exact content follows:\n' + EXPECTED.decode())
+        failures = []
+        for attempt in (1, 2):
+            spec_path = root / f'spec-{attempt}.json'
+            spec_path.write_text(json.dumps(spec))
+            action = cli('worker-request', agent, '--spec', str(spec_path))['action_id']
+            record = next(item for item in cli('actions', agent) if item['id'] == action)
+            cli('approve', agent, action, '--action-hash', record['action_hash'], '--expires-at', '4102444800')
+            result = cli('worker-execute', agent, action, '--spec', str(spec_path), timeout=150)
+            if result['exit_code'] != 0 or result['verified'] is not False:
+                raise RuntimeError('worker did not return an unverified successful process result')
+            output = json.loads(result['output'])
+            proposal = output.get('result')
+            if not isinstance(proposal, str) or not proposal:
+                raise RuntimeError('worker did not provide a patch proposal')
+            patch = root / f'proposal-{attempt}.patch'
+            patch.write_text(proposal)
+            try:
+                if scenario == 'manifest':
+                    verify_patch(original, patch, root / f'verify-{attempt}')
+                else:
+                    verify_code_patch(patch, root / f'verify-{attempt}')
+                break
+            except (RuntimeError, subprocess.CalledProcessError, OSError, ValueError) as error:
+                failures.append(str(error)[:500])
+                if attempt == 2:
+                    raise RuntimeError('both worker patch attempts failed verification: ' + '; '.join(failures)) from error
+                if len(proposal.encode()) > 4096:
+                    raise RuntimeError('unverified patch is too large to include in feedback') from error
+                spec['prompt'] += (' The independent verifier rejected the prior proposal: ' + failures[-1] +
+                                   '. Correct the patch and return only the revised unified diff, preserving the exact requested target and content. The previous untrusted proposal follows:\n' + proposal)
+        if ((workspace / 'Cargo.toml').read_bytes() != original or (source / 'Cargo.toml').read_bytes() != original
+                or (workspace / 'tests/provider.rs').read_bytes() != provider_test or (source / 'tests/provider.rs').read_bytes() != provider_test
+                or (workspace / TARGET).exists() or (source / TARGET).exists()):
+            raise RuntimeError('worker or source files changed')
+        calls = cli('calls', agent)
+        isolated_test = None
+        if os.environ.get('OLLO_EVAL_VERIFY_ISOLATED') == '1':
+            completed = subprocess.run([sys.executable, str(source / 'tests/isolated_self_verify.py'), '--scenario', scenario, '--patch', str(patch)], text=True, capture_output=True, timeout=330)
+            if completed.returncode:
+                raise RuntimeError('isolated verification failed: ' + completed.stderr[-4000:])
+            isolated_test = json.loads(completed.stdout)
+            if isolated_test['status'] != 'passed':
+                raise RuntimeError('isolated verification did not pass')
+        print(json.dumps({'status':'passed', 'scenario':scenario, 'worker_process_verified':False, 'checks':['isolated worker', 'exact approved worker', 'single patch target', 'git apply --check', 'exact fixture change', 'source and worker files unchanged'], 'isolated_test':isolated_test, 'attempts':attempt, 'previous_failures':failures, 'model_calls':len(calls), 'cost_usd':None}))
+
+
+if __name__ == '__main__':
+    main()

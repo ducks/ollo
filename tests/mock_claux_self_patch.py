@@ -1,0 +1,73 @@
+"""Opt-in isolated-worker test for a rejected patch followed by a repair."""
+import difflib
+import http.server
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+
+sys.dont_write_bytecode = True
+from self_code_fixture import fixture_patch
+
+source = Path(__file__).resolve().parents[1]
+original = (source / 'Cargo.toml').read_text()
+scenario = os.environ.get('OLLO_EVAL_SCENARIO', 'manifest')
+patch = fixture_patch() if scenario == 'rust-test' else ''.join(difflib.unified_diff(original.splitlines(keepends=True), ('# Reviewed by Ollo.\n' + original).splitlines(keepends=True), fromfile='a/Cargo.toml', tofile='b/Cargo.toml'))
+requests = []
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        requests.append(request)
+        n = len(requests)
+        if n in (1, 3):
+            path = '/workspace/tests/provider.rs' if scenario == 'rust-test' else '/workspace/Cargo.toml'
+            delta = {'tool_calls':[{'index':0, 'id':f'read-{n}', 'type':'function', 'function':{'name':'Read', 'arguments':json.dumps({'file_path':path})}}]}
+            reason = 'tool_calls'
+        else:
+            delta = {'content': 'not a diff' if n == 2 else patch}
+            reason = 'stop'
+        chunk = {'choices':[{'index':0, 'delta':delta, 'finish_reason':reason}]}
+        payload = ('data: ' + json.dumps(chunk) + '\n\ndata: [DONE]\n\n').encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+def main():
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = os.environ.copy()
+        env['OLLO_EVAL_ENDPOINT'] = f'http://127.0.0.1:{server.server_port}/v1/chat/completions'
+        env['OLLO_EVAL_MODEL'] = 'scripted-fixture'
+        env.pop('OLLO_EVAL_CREDENTIAL_ENV', None)
+        result = subprocess.run([sys.executable, str(source / 'tests/live_claux_self_patch.py')], env=env, text=True, capture_output=True, timeout=450)
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+        report = json.loads(result.stdout)
+        assert report['status'] == 'passed' and report['attempts'] == 2
+        assert len(report['previous_failures']) == 1 and report['model_calls'] == 4
+        if env.get('OLLO_EVAL_VERIFY_ISOLATED') == '1':
+            assert report['isolated_test']['status'] == 'passed'
+            assert report['isolated_test']['tests_passed'] > 0
+            assert report['isolated_test']['scenario'] == scenario
+            assert report['isolated_test']['fixture_code_executed'] == (scenario == 'rust-test')
+            assert not report['isolated_test']['unreviewed_code_executed']
+        assert len(requests) == 4
+        assert 'verifier rejected' in json.dumps(requests[2]['messages']).lower()
+        print('PASS: separately approved isolated workers repaired a rejected patch; the independent verifier accepted the second.')
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+if __name__ == '__main__':
+    main()
