@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 
 sys.dont_write_bytecode = True
@@ -44,8 +45,10 @@ def main():
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    state_parent = tempfile.TemporaryDirectory(prefix='ollo-test-state-parent-')
     try:
         env = os.environ.copy()
+        env['OLLO_EVAL_DB_DIR'] = state_parent.name
         env['OLLO_EVAL_ENDPOINT'] = f'http://127.0.0.1:{server.server_port}/v1/chat/completions'
         env['OLLO_EVAL_MODEL'] = 'scripted-fixture'
         env.pop('OLLO_EVAL_CREDENTIAL_ENV', None)
@@ -55,6 +58,7 @@ def main():
         report = json.loads(result.stdout)
         assert report['status'] == 'passed' and report['attempts'] == 2
         assert len(report['previous_failures']) == 1 and report['model_calls'] == 4
+        assert not list(Path(state_parent.name).iterdir())
         if env.get('OLLO_EVAL_VERIFY_ISOLATED') == '1':
             assert report['isolated_test']['status'] == 'passed'
             assert report['isolated_test']['tests_passed'] > 0
@@ -68,6 +72,7 @@ def main():
         server.shutdown()
         server.server_close()
         thread.join()
+        state_parent.cleanup()
 
 if __name__ == '__main__':
     main()

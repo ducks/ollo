@@ -6,6 +6,7 @@ The only model-written file is a patch; the verifier checks its target and
 exact effect before accepting it. No model-written code is executed.
 """
 import json
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import shutil
@@ -41,13 +42,16 @@ def main():
     credential_env = os.environ.get('OLLO_EVAL_CREDENTIAL_ENV')
     source = Path(__file__).resolve().parents[1]
     original = (source / 'Cargo.toml').read_bytes()
-    with tempfile.TemporaryDirectory(prefix='ollo-self-patch-') as tmp:
+    with ExitStack() as stack:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix='ollo-self-patch-'))
         root = Path(tmp)
         work = root / 'workspace'
         work.mkdir()
         (work / 'Cargo.toml').write_bytes(original)
         shutil.copy2(source / 'README.md', work / 'README.md')
-        db = root / 'state.db'
+        state_parent = os.environ.get('OLLO_EVAL_DB_DIR')
+        state_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='ollo-eval-state-', dir=state_parent))) if state_parent else root
+        db = state_root / 'state.db'
         def cli(*args):
             result = subprocess.run([binary, '--db', str(db), *args], text=True, capture_output=True, timeout=20)
             if result.returncode:

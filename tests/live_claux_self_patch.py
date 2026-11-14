@@ -5,6 +5,7 @@ OLLO_EVAL_MODEL. OLLO_EVAL_CREDENTIAL_ENV names an optional credential variable.
 The worker workspace is read-only. No model-generated code is executed.
 """
 import hashlib
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -38,7 +39,8 @@ def main():
         raise RuntimeError('unknown evaluation scenario')
     source = Path(__file__).resolve().parents[1]
     original = (source / 'Cargo.toml').read_bytes()
-    with tempfile.TemporaryDirectory(prefix='ollo-claux-self-patch-') as tmp:
+    with ExitStack() as stack:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix='ollo-claux-self-patch-'))
         root = Path(tmp)
         workspace = root / 'workspace'
         workspace.mkdir()
@@ -46,7 +48,9 @@ def main():
         provider_test = (source / 'tests/provider.rs').read_bytes()
         (workspace / 'tests').mkdir()
         (workspace / 'tests/provider.rs').write_bytes(provider_test)
-        db = root / 'state.db'
+        state_parent = os.environ.get('OLLO_EVAL_DB_DIR')
+        state_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='ollo-eval-state-', dir=state_parent))) if state_parent else root
+        db = state_root / 'state.db'
         def cli(*args, timeout=20):
             result = subprocess.run([str(binary), '--db', str(db), *args], text=True, capture_output=True, timeout=timeout)
             if result.returncode:

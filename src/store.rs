@@ -20,6 +20,29 @@ impl std::fmt::Display for DispatchPaused {
 }
 impl std::error::Error for DispatchPaused {}
 
+/// Enrich a WAL shared-memory sizing error while the SQLite handle is alive.
+/// This does not retry a transaction or change the journal mode.
+fn sqlite_diagnostic(conn: &Connection, error: anyhow::Error) -> anyhow::Error {
+    let is_shm_size = error.downcast_ref::<rusqlite::Error>().is_some_and(|error| {
+        matches!(error, rusqlite::Error::SqliteFailure(code, _) if code.extended_code == rusqlite::ffi::SQLITE_IOERR_SHMSIZE)
+    });
+    if !is_shm_size {
+        return error;
+    }
+    // SAFETY: the connection owns this live handle and is not used
+    // concurrently while its caller inspects the immediately preceding error.
+    let errno = unsafe { rusqlite::ffi::sqlite3_system_errno(conn.handle()) };
+    let cause = if errno == 0 {
+        "OS error unavailable".to_owned()
+    } else {
+        format!(
+            "OS error {errno}: {}",
+            std::io::Error::from_raw_os_error(errno)
+        )
+    };
+    error.context(format!("SQLite could not resize its WAL shared-memory file ({cause}); check free space, quotas, and filesystem health before retrying"))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Agent {
     pub id: String,
@@ -57,18 +80,22 @@ impl ApprovalClient {
         let conn =
             Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
-        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(
-            version == SCHEMA_VERSION,
-            "database needs a compatible supervisor to initialize or migrate it"
-        );
-        let journal: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
-        ensure!(
-            journal.eq_ignore_ascii_case("wal"),
-            "agent database must use WAL mode"
-        );
+        let initialize = || -> Result<()> {
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            conn.pragma_update(None, "synchronous", "FULL")?;
+            let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            ensure!(
+                version == SCHEMA_VERSION,
+                "database needs a compatible supervisor to initialize or migrate it"
+            );
+            let journal: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+            ensure!(
+                journal.eq_ignore_ascii_case("wal"),
+                "agent database must use WAL mode"
+            );
+            Ok(())
+        };
+        initialize().map_err(|error| sqlite_diagnostic(&conn, error))?;
         Ok(Self {
             inner: Store {
                 conn,
@@ -80,6 +107,9 @@ impl ApprovalClient {
 
     pub fn inspect(&self, agent: &str) -> Result<Agent> {
         self.inner.inspect(agent)
+    }
+    pub fn annotate_sqlite_error(&self, error: anyhow::Error) -> anyhow::Error {
+        sqlite_diagnostic(&self.inner.conn, error)
     }
     pub fn list(&self) -> Result<Vec<Agent>> {
         self.inner.list()
@@ -200,63 +230,64 @@ impl Store {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600))?;
         }
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
-        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(
-            version <= SCHEMA_VERSION,
-            "unsupported database version {version}"
-        );
-        if version == 0 {
-            conn.execute_batch("BEGIN IMMEDIATE;
+        let initialize = || -> Result<()> {
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "synchronous", "FULL")?;
+            let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            ensure!(
+                version <= SCHEMA_VERSION,
+                "unsupported database version {version}"
+            );
+            if version == 0 {
+                conn.execute_batch("BEGIN IMMEDIATE;
                 CREATE TABLE agents(id TEXT PRIMARY KEY, objective TEXT NOT NULL, workspace TEXT NOT NULL UNIQUE, state TEXT NOT NULL, policy_revision INTEGER NOT NULL DEFAULT 1);
                 CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL REFERENCES agents(id), kind TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
                 CREATE TABLE actions(id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), tool TEXT NOT NULL, args TEXT NOT NULL, action_hash TEXT NOT NULL, policy_revision INTEGER NOT NULL, status TEXT NOT NULL, outcome TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
                 CREATE TABLE approvals(action_id TEXT PRIMARY KEY REFERENCES actions(id), action_hash TEXT NOT NULL, policy_revision INTEGER NOT NULL, decision TEXT NOT NULL, expires_at INTEGER NOT NULL);
                 PRAGMA user_version=1; COMMIT;")?;
-        }
-        if version < 2 {
-            conn.execute_batch("BEGIN IMMEDIATE;
+            }
+            if version < 2 {
+                conn.execute_batch("BEGIN IMMEDIATE;
                 CREATE TABLE capabilities(agent_id TEXT NOT NULL REFERENCES agents(id), tool TEXT NOT NULL, PRIMARY KEY(agent_id,tool));
                 PRAGMA user_version=2; COMMIT;")?;
-        }
-        if version < 3 {
-            conn.execute_batch("BEGIN IMMEDIATE;
+            }
+            if version < 3 {
+                conn.execute_batch("BEGIN IMMEDIATE;
                 CREATE TABLE provider_configs(agent_id TEXT PRIMARY KEY REFERENCES agents(id), config TEXT NOT NULL, max_calls INTEGER NOT NULL CHECK(max_calls>0));
                 CREATE TABLE model_calls(id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), config TEXT NOT NULL, request TEXT NOT NULL, status TEXT NOT NULL, response TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
                 PRAGMA user_version=3; COMMIT;")?;
-        }
-        if version < 4 {
-            conn.execute_batch("BEGIN IMMEDIATE;
+            }
+            if version < 4 {
+                conn.execute_batch("BEGIN IMMEDIATE;
                 CREATE TABLE wakeups(agent_id TEXT PRIMARY KEY REFERENCES agents(id), kind TEXT NOT NULL, due_at INTEGER, event_key TEXT);
                 UPDATE agents SET state='action_ready' WHERE state='ready' AND EXISTS(SELECT 1 FROM actions WHERE actions.agent_id=agents.id AND status='approved');
                 PRAGMA user_version=4; COMMIT;")?;
-        }
-        if version < 5 {
-            conn.execute_batch("BEGIN IMMEDIATE;
+            }
+            if version < 5 {
+                conn.execute_batch("BEGIN IMMEDIATE;
                 CREATE TABLE capability_requests(agent_id TEXT NOT NULL REFERENCES agents(id), request_key TEXT NOT NULL, request_json TEXT NOT NULL, action_id TEXT NOT NULL UNIQUE REFERENCES actions(id), PRIMARY KEY(agent_id,request_key));
                 PRAGMA user_version=5; COMMIT;")?;
-        }
-        if version < 6 {
-            conn.execute_batch(
-                "BEGIN IMMEDIATE;
+            }
+            if version < 6 {
+                conn.execute_batch(
+                    "BEGIN IMMEDIATE;
                 ALTER TABLE agents ADD COLUMN workspace_device TEXT;
                 ALTER TABLE agents ADD COLUMN workspace_inode TEXT;
                 PRAGMA user_version=6; COMMIT;",
-            )?;
-        }
-        if version < 7 {
-            conn.execute_batch(
-                "BEGIN IMMEDIATE;
+                )?;
+            }
+            if version < 7 {
+                conn.execute_batch(
+                    "BEGIN IMMEDIATE;
                 ALTER TABLE model_calls ADD COLUMN kind TEXT NOT NULL DEFAULT 'manual';
                 ALTER TABLE model_calls ADD COLUMN action_id TEXT REFERENCES actions(id);
                 PRAGMA user_version=7; COMMIT;",
-            )?;
-        }
-        if version < 8 {
-            conn.execute_batch(
-                "BEGIN IMMEDIATE;
+                )?;
+            }
+            if version < 8 {
+                conn.execute_batch(
+                    "BEGIN IMMEDIATE;
                 CREATE TABLE claux_child_requests(
                     parent_action_id TEXT NOT NULL REFERENCES actions(id),
                     request_id TEXT NOT NULL,
@@ -269,17 +300,17 @@ impl Store {
                     PRIMARY KEY(parent_action_id,request_id)
                 );
                 PRAGMA user_version=8; COMMIT;",
-            )?;
-        }
-        if version < 9 {
-            conn.execute_batch(
-                "BEGIN IMMEDIATE;
+                )?;
+            }
+            if version < 9 {
+                conn.execute_batch(
+                    "BEGIN IMMEDIATE;
                 CREATE TABLE agent_pauses(agent_id TEXT PRIMARY KEY REFERENCES agents(id));
                 PRAGMA user_version=9; COMMIT;",
-            )?;
-        }
-        if version < 10 {
-            conn.execute_batch(
+                )?;
+            }
+            if version < 10 {
+                conn.execute_batch(
                 "BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS agent_pauses(agent_id TEXT PRIMARY KEY REFERENCES agents(id));
                 ALTER TABLE claux_child_requests RENAME TO claux_child_requests_v8;
@@ -298,14 +329,23 @@ impl Store {
                 DROP TABLE claux_child_requests_v8;
                 PRAGMA user_version=10; COMMIT;",
             )?;
-        }
+            }
+            Ok(())
+        };
+        initialize().map_err(|error| sqlite_diagnostic(&conn, error))?;
         let mut store = Self {
             conn,
             _lock: Some(lock),
             db_path,
         };
-        store.recover()?;
+        if let Err(error) = store.recover() {
+            return Err(sqlite_diagnostic(&store.conn, error));
+        }
         Ok(store)
+    }
+
+    pub fn annotate_sqlite_error(&self, error: anyhow::Error) -> anyhow::Error {
+        sqlite_diagnostic(&self.conn, error)
     }
 
     pub fn create_agent(&mut self, objective: &str, workspace: &Path) -> Result<String> {
