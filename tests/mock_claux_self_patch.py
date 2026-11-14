@@ -44,12 +44,15 @@ def main():
         env['OLLO_EVAL_ENDPOINT'] = f'http://127.0.0.1:{server.server_port}/v1/chat/completions'
         env['OLLO_EVAL_MODEL'] = 'scripted-fixture'
         env.pop('OLLO_EVAL_CREDENTIAL_ENV', None)
-        result = subprocess.run([sys.executable, str(source / 'tests/live_claux_self_patch.py')], env=env, text=True, capture_output=True, timeout=300)
+        result = subprocess.run([sys.executable, str(source / 'tests/live_claux_self_patch.py')], env=env, text=True, capture_output=True, timeout=450)
         if result.returncode:
             raise RuntimeError(result.stderr)
         report = json.loads(result.stdout)
         assert report['status'] == 'passed' and report['attempts'] == 2
         assert len(report['previous_failures']) == 1 and report['model_calls'] == 4
+        if env.get('OLLO_EVAL_VERIFY_ISOLATED') == '1':
+            assert report['isolated_test']['status'] == 'passed'
+            assert report['isolated_test']['tests_passed'] > 0
         assert len(requests) == 4
         assert 'verifier rejected' in json.dumps(requests[2]['messages']).lower()
         print('PASS: separately approved isolated workers repaired a rejected patch; the independent verifier accepted the second.')

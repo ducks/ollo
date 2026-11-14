@@ -93,7 +93,15 @@ def main():
         if (workspace / 'Cargo.toml').read_bytes() != original or (source / 'Cargo.toml').read_bytes() != original:
             raise RuntimeError('worker or source manifest changed')
         calls = cli('calls', agent)
-        print(json.dumps({'status':'passed', 'worker_process_verified':False, 'checks':['isolated worker', 'exact approved worker', 'single patch target', 'git apply --check', 'exact manifest change', 'TOML semantics unchanged', 'source and worker manifests unchanged'], 'attempts':attempt, 'previous_failures':failures, 'model_calls':len(calls), 'cost_usd':None}))
+        isolated_test = None
+        if os.environ.get('OLLO_EVAL_VERIFY_ISOLATED') == '1':
+            completed = subprocess.run([sys.executable, str(source / 'tests/isolated_self_verify.py'), '--patch', str(patch)], text=True, capture_output=True, timeout=330)
+            if completed.returncode:
+                raise RuntimeError('isolated verification failed: ' + completed.stderr[-4000:])
+            isolated_test = json.loads(completed.stdout)
+            if isolated_test['status'] != 'passed':
+                raise RuntimeError('isolated verification did not pass')
+        print(json.dumps({'status':'passed', 'worker_process_verified':False, 'checks':['isolated worker', 'exact approved worker', 'single patch target', 'git apply --check', 'exact manifest change', 'TOML semantics unchanged', 'source and worker manifests unchanged'], 'isolated_test':isolated_test, 'attempts':attempt, 'previous_failures':failures, 'model_calls':len(calls), 'cost_usd':None}))
 
 
 if __name__ == '__main__':
