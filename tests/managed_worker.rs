@@ -21,7 +21,9 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("work");
     std::fs::create_dir(&workspace).unwrap();
-    std::fs::write(workspace.join("fixture.txt"), "bounded read fixture").unwrap();
+    let manifest = include_str!("../Cargo.toml");
+    assert!(manifest.starts_with("[package]\nname = \"ollo\"\ndefault-run = \"ollo\"\n"));
+    std::fs::write(workspace.join("Cargo.toml"), manifest).unwrap();
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     upstream.set_nonblocking(true).unwrap();
     let endpoint = format!(
@@ -51,7 +53,7 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
         gate_sha256: managed_worker::file_sha256(&gate).unwrap(),
         gate_path: gate,
         cgroup_parent: delegated.into(),
-        prompt: "Write the file.".into(),
+        prompt: "Read Cargo.toml and propose a patch adding a first-line comment.".into(),
         timeout_seconds: 30,
         memory_bytes: 512 * 1024 * 1024,
         max_processes: 32,
@@ -106,11 +108,11 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
             reader.read_exact(&mut body).unwrap();
             messages.push(serde_json::from_slice::<Value>(&body).unwrap());
             let chunk = if n == 0 {
-                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"read_fixture","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"/workspace/fixture.txt\"}"}}]},"finish_reason":"tool_calls"}]})
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"read_fixture","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"/workspace/Cargo.toml\"}"}}]},"finish_reason":"tool_calls"}]})
             } else if n == 1 {
                 json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"write_fixture","type":"function","function":{"name":"Write","arguments":"{\"file_path\":\"/workspace/no-file\",\"content\":\"fixture\"}"}}]},"finish_reason":"tool_calls"}]})
             } else {
-                json!({"choices":[{"index":0,"delta":{"content":"Finished."},"finish_reason":"stop"}]})
+                json!({"choices":[{"index":0,"delta":{"content":"--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,3 +1,4 @@\n+# Reviewed by Ollo.\n [package]\n name = \"ollo\"\n default-run = \"ollo\"\n"},"finish_reason":"stop"}]})
             };
             let payload = format!("data: {chunk}\n\ndata: [DONE]\n\n");
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",payload.len(),payload).unwrap();
@@ -129,15 +131,48 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
         }
     };
     let messages = provider_thread.join().unwrap();
-    assert!(messages[1]["messages"]
-        .to_string()
-        .contains("bounded read fixture"));
+    assert!(messages[1]["messages"].to_string().contains("default-run"));
     assert!(messages[2]["messages"]
         .to_string()
         .to_lowercase()
         .contains("denied"));
     assert_eq!(result["exit_code"], 0);
     assert_eq!(result["verified"], false);
+    let worker_output: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
+    let patch = worker_output["result"].as_str().unwrap();
+    let verification = tempfile::tempdir().unwrap();
+    std::fs::write(verification.path().join("Cargo.toml"), manifest).unwrap();
+    for check in [true, false] {
+        let mut command = std::process::Command::new("git");
+        command.arg("apply");
+        if check {
+            command.arg("--check");
+        }
+        let mut child = command
+            .arg("-")
+            .current_dir(verification.path())
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(patch.as_bytes())
+            .unwrap();
+        assert!(
+            child.wait().unwrap().success(),
+            "proposed patch failed verification"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(verification.path().join("Cargo.toml")).unwrap(),
+        format!("# Reviewed by Ollo.\n{manifest}")
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("Cargo.toml")).unwrap(),
+        manifest
+    );
     assert!(!workspace.join("no-file").exists());
     assert_eq!(store.model_calls(&agent).unwrap().len(), 3);
     let children = store.claux_children(&agent, &parent).unwrap();
