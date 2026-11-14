@@ -8,9 +8,13 @@ import subprocess
 import sys
 import threading
 
+sys.dont_write_bytecode = True
+from self_code_fixture import fixture_patch
+
 source = Path(__file__).resolve().parents[1]
 original = (source / 'Cargo.toml').read_text()
-patch = ''.join(difflib.unified_diff(original.splitlines(keepends=True), ('# Reviewed by Ollo.\n' + original).splitlines(keepends=True), fromfile='a/Cargo.toml', tofile='b/Cargo.toml'))
+scenario = os.environ.get('OLLO_EVAL_SCENARIO', 'manifest')
+patch = fixture_patch() if scenario == 'rust-test' else ''.join(difflib.unified_diff(original.splitlines(keepends=True), ('# Reviewed by Ollo.\n' + original).splitlines(keepends=True), fromfile='a/Cargo.toml', tofile='b/Cargo.toml'))
 requests = []
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -22,7 +26,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         requests.append(request)
         n = len(requests)
         if n in (1, 3):
-            delta = {'tool_calls':[{'index':0, 'id':f'read-{n}', 'type':'function', 'function':{'name':'Read', 'arguments':json.dumps({'file_path':'/workspace/Cargo.toml'})}}]}
+            path = '/workspace/tests/provider.rs' if scenario == 'rust-test' else '/workspace/Cargo.toml'
+            delta = {'tool_calls':[{'index':0, 'id':f'read-{n}', 'type':'function', 'function':{'name':'Read', 'arguments':json.dumps({'file_path':path})}}]}
             reason = 'tool_calls'
         else:
             delta = {'content': 'not a diff' if n == 2 else patch}
@@ -53,6 +58,9 @@ def main():
         if env.get('OLLO_EVAL_VERIFY_ISOLATED') == '1':
             assert report['isolated_test']['status'] == 'passed'
             assert report['isolated_test']['tests_passed'] > 0
+            assert report['isolated_test']['scenario'] == scenario
+            assert report['isolated_test']['fixture_code_executed'] == (scenario == 'rust-test')
+            assert not report['isolated_test']['unreviewed_code_executed']
         assert len(requests) == 4
         assert 'verifier rejected' in json.dumps(requests[2]['messages']).lower()
         print('PASS: separately approved isolated workers repaired a rejected patch; the independent verifier accepted the second.')

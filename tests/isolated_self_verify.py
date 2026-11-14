@@ -1,10 +1,9 @@
 """Opt-in isolated Rust verification of a fixed, independently checked patch.
 
 This is an evaluation fixture, not a general-purpose command sandbox. It runs
-only a hardcoded test and accepts only the exact comment patch checked by
-self_patch_smoke.verify_patch. Requires Linux, Bubblewrap, git, a local Rust
-toolchain and a populated offline Cargo registry. Run under a disposable cgroup
-with resource limits; see docs/evaluation.md. It does not execute model output.
+only hardcoded tests and accepts only exact, independently checked changes.
+Requires Linux, Bubblewrap, git, a local Rust toolchain and a populated offline
+Cargo registry. Run under a disposable cgroup with resource limits; see docs.
 """
 import argparse
 import difflib
@@ -20,11 +19,13 @@ import tempfile
 
 sys.dont_write_bytecode = True
 from self_patch_smoke import verify_patch
+from self_code_fixture import TARGET, fixture_patch, verify_code_patch
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--patch', type=Path, help='candidate patch; defaults to a scripted fixture')
+    parser.add_argument('--scenario', choices=('manifest', 'rust-test'), default='manifest')
     args = parser.parse_args()
     if sys.platform != 'linux':
         raise SystemExit('SKIP: requires Linux and Bubblewrap')
@@ -48,11 +49,22 @@ def main():
             patch = args.patch.resolve(strict=True)
         else:
             patch = root / 'fixture.patch'
-            text = original.decode()
-            patch.write_text(''.join(difflib.unified_diff(text.splitlines(keepends=True), ('# Reviewed by Ollo.\n' + text).splitlines(keepends=True), fromfile='a/Cargo.toml', tofile='b/Cargo.toml')))
+            if args.scenario == 'manifest':
+                text = original.decode()
+                patch.write_text(''.join(difflib.unified_diff(text.splitlines(keepends=True), ('# Reviewed by Ollo.\n' + text).splitlines(keepends=True), fromfile='a/Cargo.toml', tofile='b/Cargo.toml')))
+            else:
+                patch.write_text(fixture_patch())
         verify = root / 'checked'
-        verify_patch(original, patch, verify)
-        (checkout / 'Cargo.toml').write_bytes((verify / 'Cargo.toml').read_bytes())
+        if args.scenario == 'manifest':
+            verify_patch(original, patch, verify)
+            (checkout / 'Cargo.toml').write_bytes((verify / 'Cargo.toml').read_bytes())
+            test_target = 'provider'
+        else:
+            verify_code_patch(patch, verify)
+            if (checkout / TARGET).exists():
+                raise RuntimeError('fixture target already exists in committed checkout')
+            (checkout / TARGET).write_bytes((verify / TARGET).read_bytes())
+            test_target = 'ollo_self_host'
         command = [
             '/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--new-session',
             '--cap-drop', 'ALL', '--clearenv', '--setenv', 'HOME', '/tmp',
@@ -67,7 +79,7 @@ def main():
         ]
         for path in registry_parts:
             command += ['--ro-bind', str(path), '/cargo/registry/' + path.name]
-        command += ['--', '/toolchain/bin/cargo', 'test', '--offline', '--locked', '--test', 'provider']
+        command += ['--', '/toolchain/bin/cargo', 'test', '--offline', '--locked', '--test', test_target]
         # This tests the checked fixture only. A failure or timeout is not a pass.
         result = subprocess.run(command, capture_output=True, text=True, timeout=300)
         if result.returncode:
@@ -77,7 +89,7 @@ def main():
             raise RuntimeError('test process exited without any passing tests')
         if (source / 'Cargo.toml').read_bytes() != original:
             raise RuntimeError('source manifest changed during verification')
-        print(json.dumps({'status':'passed', 'checks':['exact fixture patch', 'network-isolated Bubblewrap', 'cargo test --offline --locked --test provider', 'source manifest unchanged'], 'tests_passed':int(summary.group(1)), 'generated_code_executed':False}))
+        print(json.dumps({'status':'passed', 'scenario':args.scenario, 'checks':['exact fixture patch', 'network-isolated Bubblewrap', f'cargo test --offline --locked --test {test_target}', 'source manifest unchanged'], 'tests_passed':int(summary.group(1)), 'fixture_code_executed':args.scenario == 'rust-test', 'unreviewed_code_executed':False}))
 
 
 if __name__ == '__main__':
