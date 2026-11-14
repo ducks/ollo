@@ -369,103 +369,110 @@ async fn main() -> Result<()> {
     }
     if let Command::Observe { command } = &cli.command {
         let client = ApprovalClient::open(&cli.db)?;
-        let result = match command {
-            ObserveCommand::List => json!(client.list()?),
-            ObserveCommand::Inspect { agent } => json!(client.inspect(agent)?),
-            ObserveCommand::Actions { agent } => json!(client.actions(agent)?),
-            ObserveCommand::Logs { agent } => json!(client.events(agent)?),
-            ObserveCommand::Calls { agent } => json!(client.model_calls(agent)?),
-            ObserveCommand::WorkspaceWrite { agent, action } => {
-                json!(client.inspect_workspace_write(agent, action)?)
-            }
-        };
+        let result: Result<Value> = (|| {
+            Ok(match command {
+                ObserveCommand::List => json!(client.list()?),
+                ObserveCommand::Inspect { agent } => json!(client.inspect(agent)?),
+                ObserveCommand::Actions { agent } => json!(client.actions(agent)?),
+                ObserveCommand::Logs { agent } => json!(client.events(agent)?),
+                ObserveCommand::Calls { agent } => json!(client.model_calls(agent)?),
+                ObserveCommand::WorkspaceWrite { agent, action } => {
+                    json!(client.inspect_workspace_write(agent, action)?)
+                }
+            })
+        })();
+        let result = result.map_err(|error| client.annotate_sqlite_error(error))?;
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
     }
     if let Command::Approval { command } = &cli.command {
         let mut client = ApprovalClient::open(&cli.db)?;
-        let result = match command {
-            ApprovalCommand::ReconcileWorkspaceWrite {
-                agent,
-                action,
-                resolution,
-                evidence,
-            } => {
-                client.reconcile_workspace_write(agent, action, resolution, evidence)?;
-                json!({"status":"reconciled", "action_id":action})
-            }
-            ApprovalCommand::ReconcileCall {
-                agent,
-                call,
-                evidence,
-            } => {
-                client.reconcile_model_call(agent, call, evidence)?;
-                json!({"status":"reconciled", "call_id":call})
-            }
-            ApprovalCommand::Pause { agent } => {
-                client.set_dispatch_paused(agent, true)?;
-                json!({"dispatch_paused":true})
-            }
-            ApprovalCommand::Resume { agent } => {
-                client.set_dispatch_paused(agent, false)?;
-                json!({"dispatch_paused":false})
-            }
-            ApprovalCommand::Revise {
-                agent,
-                call,
-                feedback,
-            } => {
-                client.request_revision(agent, call, feedback)?;
-                json!({"status":"ready", "call_id":call})
-            }
-            ApprovalCommand::Complete {
-                agent,
-                call,
-                evidence,
-            } => {
-                client.accept_completion(agent, call, evidence)?;
-                json!({"status":"completed", "call_id":call})
-            }
-            ApprovalCommand::Inspect { agent } => serde_json::to_value(client.inspect(agent)?)?,
-            ApprovalCommand::Actions { agent } => json!(client.actions(agent)?),
-            ApprovalCommand::Signal {
-                agent,
-                key,
-                payload,
-            } => {
-                client.signal(
+        let result: Result<Value> = (|| {
+            Ok(match command {
+                ApprovalCommand::ReconcileWorkspaceWrite {
+                    agent,
+                    action,
+                    resolution,
+                    evidence,
+                } => {
+                    client.reconcile_workspace_write(agent, action, resolution, evidence)?;
+                    json!({"status":"reconciled", "action_id":action})
+                }
+                ApprovalCommand::ReconcileCall {
+                    agent,
+                    call,
+                    evidence,
+                } => {
+                    client.reconcile_model_call(agent, call, evidence)?;
+                    json!({"status":"reconciled", "call_id":call})
+                }
+                ApprovalCommand::Pause { agent } => {
+                    client.set_dispatch_paused(agent, true)?;
+                    json!({"dispatch_paused":true})
+                }
+                ApprovalCommand::Resume { agent } => {
+                    client.set_dispatch_paused(agent, false)?;
+                    json!({"dispatch_paused":false})
+                }
+                ApprovalCommand::Revise {
+                    agent,
+                    call,
+                    feedback,
+                } => {
+                    client.request_revision(agent, call, feedback)?;
+                    json!({"status":"ready", "call_id":call})
+                }
+                ApprovalCommand::Complete {
+                    agent,
+                    call,
+                    evidence,
+                } => {
+                    client.accept_completion(agent, call, evidence)?;
+                    json!({"status":"completed", "call_id":call})
+                }
+                ApprovalCommand::Inspect { agent } => serde_json::to_value(client.inspect(agent)?)?,
+                ApprovalCommand::Actions { agent } => json!(client.actions(agent)?),
+                ApprovalCommand::Signal {
                     agent,
                     key,
-                    serde_json::from_str(payload).context("--payload must be JSON")?,
-                )?;
-                json!({"status":"signaled"})
-            }
-            ApprovalCommand::ClauxChildren { agent, parent } => {
-                json!(client.claux_children(agent, parent)?)
-            }
-            ApprovalCommand::Allow {
-                agent,
-                action,
-                action_hash,
-                expires_at,
-            } => {
-                client.decide(agent, action, action_hash, true, *expires_at)?;
-                json!({"decision":"approved"})
-            }
-            ApprovalCommand::Deny {
-                agent,
-                action,
-                action_hash,
-            } => {
-                client.decide(agent, action, action_hash, false, 0)?;
-                json!({"decision":"denied"})
-            }
-        };
+                    payload,
+                } => {
+                    client.signal(
+                        agent,
+                        key,
+                        serde_json::from_str(payload).context("--payload must be JSON")?,
+                    )?;
+                    json!({"status":"signaled"})
+                }
+                ApprovalCommand::ClauxChildren { agent, parent } => {
+                    json!(client.claux_children(agent, parent)?)
+                }
+                ApprovalCommand::Allow {
+                    agent,
+                    action,
+                    action_hash,
+                    expires_at,
+                } => {
+                    client.decide(agent, action, action_hash, true, *expires_at)?;
+                    json!({"decision":"approved"})
+                }
+                ApprovalCommand::Deny {
+                    agent,
+                    action,
+                    action_hash,
+                } => {
+                    client.decide(agent, action, action_hash, false, 0)?;
+                    json!({"decision":"denied"})
+                }
+            })
+        })();
+        let result = result.map_err(|error| client.annotate_sqlite_error(error))?;
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
     }
     let mut store = Store::open(&cli.db)?;
-    let result: Value = match cli.command {
+    let result: Result<Value> = async {
+    Ok(match cli.command {
         Command::Observe { .. } => unreachable!("observe handled before opening the database"),
         Command::Eval { .. } => unreachable!("eval handled before opening the database"),
         Command::Approval { .. } => unreachable!("approval handled before opening the database"),
@@ -708,7 +715,9 @@ async fn main() -> Result<()> {
             store.reconcile(&agent, &action, &resolution, &evidence)?;
             json!({"resolution":resolution})
         }
-    };
+    })
+    }.await;
+    let result = result.map_err(|error| store.annotate_sqlite_error(error))?;
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
