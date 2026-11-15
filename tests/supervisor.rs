@@ -54,11 +54,12 @@ fn final_reply() -> ModelReply {
         usage: None,
     }
 }
-fn options() -> Options {
+fn options() -> Options<'static> {
     Options {
         max_steps: 20,
         wait: false,
         allow_workers: false,
+        worker_template: None,
         max_idle: Duration::from_secs(2),
     }
 }
@@ -862,4 +863,87 @@ async fn worker_dispatch_requires_opt_in_and_exact_approval() {
         .is_err());
     assert_eq!(store.actions(&agent).unwrap()[0]["status"], "approved");
     assert!(model.seen.is_empty());
+}
+
+#[tokio::test]
+async fn worker_request_snapshots_operator_template_and_survives_restart() {
+    let (root, mut store, agent) = setup(3);
+    store.grant(&agent, "claux.worker").unwrap();
+    let template = json!({"claux_path":"/operator/claux", "claux_sha256":"pinned", "prompt":"operator placeholder", "max_model_calls":2});
+    let mut model = Script::new(vec![tool(
+        "request_worker",
+        json!({"prompt":"Inspect the provider"}),
+        "worker",
+    )]);
+    let opts = Options {
+        worker_template: Some(&template),
+        allow_workers: true,
+        ..options()
+    };
+    let first = supervisor::run(&mut store, &agent, &mut model, opts)
+        .await
+        .unwrap();
+    assert_eq!(first.reason, "approval_required");
+    let action = first.action_id.unwrap();
+    let saved = store.actions(&agent).unwrap().pop().unwrap();
+    assert_eq!(saved["args"]["prompt"], "Inspect the provider");
+    assert_eq!(saved["args"]["claux_path"], "/operator/claux");
+    assert_eq!(saved["args"]["max_model_calls"], 2);
+    assert_eq!(saved["tool"], "claux.worker");
+    let model_calls = store.model_calls(&agent).unwrap();
+    assert_eq!(
+        model_calls[0]["response"]["tool_calls"][0]["arguments"],
+        json!({"prompt":"Inspect the provider"})
+    );
+    drop(store);
+    let mut store = Store::open(&root.path().join("db")).unwrap();
+    assert_eq!(store.actions(&agent).unwrap()[0]["args"], saved["args"]);
+    let pending = supervisor::run(&mut store, &agent, &mut model, options())
+        .await
+        .unwrap();
+    assert_eq!(pending.reason, "approval_required");
+    assert_eq!(pending.action_id.as_deref(), Some(action.as_str()));
+    approve(&mut store, &agent, &action);
+    let disabled = supervisor::run(&mut store, &agent, &mut model, options())
+        .await
+        .unwrap();
+    assert_eq!(disabled.reason, "unsupported_action");
+}
+
+#[tokio::test]
+async fn worker_request_rejects_forged_settings_missing_authority_and_bad_prompts() {
+    for (grant, template_enabled, allow, args) in [
+        (
+            true,
+            true,
+            true,
+            json!({"prompt":"do it", "claux_path":"/evil"}),
+        ),
+        (true, true, true, json!({"prompt":"   "})),
+        (true, true, true, json!({"prompt":"x".repeat(8193)})),
+        (false, true, true, json!({"prompt":"do it"})),
+        (true, false, true, json!({"prompt":"do it"})),
+        (true, true, false, json!({"prompt":"do it"})),
+    ] {
+        let (_root, mut store, agent) = setup(2);
+        if grant {
+            store.grant(&agent, "claux.worker").unwrap();
+        }
+        let template = json!({"claux_path":"/operator/claux", "prompt":"placeholder"});
+        let mut model = Script::new(vec![tool("request_worker", args, "worker")]);
+        let opts = Options {
+            worker_template: if template_enabled {
+                Some(&template)
+            } else {
+                None
+            },
+            allow_workers: allow,
+            ..options()
+        };
+        let result = supervisor::run(&mut store, &agent, &mut model, opts)
+            .await
+            .unwrap();
+        assert_eq!(result.reason, "review_required");
+        assert!(store.actions(&agent).unwrap().is_empty());
+    }
 }

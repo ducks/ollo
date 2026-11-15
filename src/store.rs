@@ -923,6 +923,17 @@ impl Store {
         call: &str,
         reply: &ModelReply,
     ) -> Result<Option<String>> {
+        self.finish_agent_decision_with_worker(agent, call, reply, None)
+    }
+
+    /// The template is supplied by the operator, never by a model tool call.
+    pub fn finish_agent_decision_with_worker(
+        &mut self,
+        agent: &str,
+        call: &str,
+        reply: &ModelReply,
+        worker_template: Option<&Value>,
+    ) -> Result<Option<String>> {
         let response = serde_json::to_string(reply)?;
         ensure!(
             response.len() <= 2 * 1024 * 1024,
@@ -953,8 +964,24 @@ impl Store {
             let tool = &reply.tool_calls[0];
             let canonical = crate::workspace::canonical_model_tool(&tool.name);
             let schedule = crate::schedule::parse(&tool.name, &tool.arguments).ok();
+            let worker_args = if tool.name == "request_worker" {
+                worker_template.and_then(|template| {
+                    let args = tool.arguments.as_object()?;
+                    let prompt = args.get("prompt")?.as_str()?;
+                    if args.len() != 1 || prompt.trim().is_empty() || prompt.len() > 8192 {
+                        return None;
+                    }
+                    let mut spec = template.as_object()?.clone();
+                    spec.insert("prompt".into(), Value::String(prompt.into()));
+                    Some(Value::Object(spec))
+                })
+            } else {
+                None
+            };
             let capability = if schedule.is_some() {
                 Some(crate::schedule::CAPABILITY)
+            } else if worker_args.is_some() {
+                Some("claux.worker")
             } else {
                 canonical
             };
@@ -965,12 +992,15 @@ impl Store {
             )?;
             if granted
                 && (schedule.is_some()
+                    || worker_args.is_some()
                     || canonical.is_some_and(|name| {
                         crate::workspace::validate_tool_request(name, &tool.arguments).is_ok()
                     }))
             {
                 let id = if let Some(request) = schedule {
                     crate::schedule::schedule(&tx, agent, &tool.name, &tool.arguments, request)?
+                } else if let Some(args) = worker_args {
+                    propose_action(&tx, agent, "claux.worker", args)?.0
                 } else {
                     propose_action(
                         &tx,

@@ -34,11 +34,13 @@ impl ModelDriver for LiveModel {
     }
 }
 #[derive(Clone, Copy)]
-pub struct Options {
+pub struct Options<'a> {
     pub max_steps: u32,
     pub wait: bool,
     /// Permit the explicitly approved experimental local worker to run.
     pub allow_workers: bool,
+    /// Operator-owned worker specification, with its prompt replaced by the request.
+    pub worker_template: Option<&'a Value>,
     pub max_idle: Duration,
 }
 #[derive(Debug, Serialize)]
@@ -72,7 +74,7 @@ pub async fn run<M: ModelDriver>(
     store: &mut Store,
     agent_id: &str,
     model: &mut M,
-    options: Options,
+    options: Options<'_>,
 ) -> Result<RunReport> {
     ensure!(
         (1..=10000).contains(&options.max_steps),
@@ -177,7 +179,10 @@ pub async fn run<M: ModelDriver>(
                     Some(_) => {}
                 }
                 let messages = store.agent_context(agent_id)?;
-                let tools = agent::tool_schemas(&store.granted_tools(agent_id)?);
+                let tools = agent::tool_schemas_with_worker(
+                    &store.granted_tools(agent_id)?,
+                    options.allow_workers && options.worker_template.is_some(),
+                );
                 let (call, config) = match store.begin_agent_call(agent_id, &messages) {
                     Ok(call) => call,
                     Err(error) if error.downcast_ref::<DispatchPaused>().is_some() => {
@@ -194,7 +199,16 @@ pub async fn run<M: ModelDriver>(
                 steps += 1;
                 match model.complete(&config, &messages, &tools).await {
                     Ok(reply) => {
-                        if let Err(error) = store.finish_agent_decision(agent_id, &call, &reply) {
+                        if let Err(error) = store.finish_agent_decision_with_worker(
+                            agent_id,
+                            &call,
+                            &reply,
+                            if options.allow_workers {
+                                options.worker_template
+                            } else {
+                                None
+                            },
+                        ) {
                             store.mark_model_call_uncertain(agent_id, &call)?;
                             return Err(error);
                         }

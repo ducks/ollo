@@ -53,6 +53,7 @@ pub async fn run<M: ModelDriver>(
                     max_steps: 1,
                     wait: false,
                     allow_workers: false,
+                    worker_template: None,
                     max_idle,
                 },
             )
