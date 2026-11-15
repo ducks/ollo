@@ -120,16 +120,28 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
         messages
     });
 
-    let mut worker = managed_worker::start(&mut store, &agent, &parent, &spec).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(40);
-    let result = loop {
-        match runtime.block_on(worker.poll(&mut store)) {
-            Ok(Some(result)) => break result,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            other => panic!("worker result: {other:?}"),
-        }
-    };
+    let report = runtime
+        .block_on(ollo::supervisor::run(
+            &mut store,
+            &agent,
+            &mut ollo::supervisor::LiveModel,
+            ollo::supervisor::Options {
+                max_steps: 1,
+                wait: false,
+                allow_workers: true,
+                max_idle: Duration::from_secs(2),
+            },
+        ))
+        .unwrap();
+    assert_eq!(report.reason, "step_limit");
+    let action = store
+        .actions(&agent)
+        .unwrap()
+        .into_iter()
+        .find(|a| a["id"] == parent)
+        .unwrap();
+    let result: Value = serde_json::from_str(action["outcome"].as_str().unwrap()).unwrap();
     let messages = provider_thread.join().unwrap();
     assert!(messages[1]["messages"].to_string().contains("default-run"));
     assert!(messages[2]["messages"]

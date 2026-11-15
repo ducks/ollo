@@ -2,7 +2,8 @@
 
 Requires OLLO_TEST_CGROUP, OLLO_TEST_CLAUX, OLLO_EVAL_ENDPOINT, and
 OLLO_EVAL_MODEL. OLLO_EVAL_CREDENTIAL_ENV names an optional credential variable.
-The worker workspace is read-only. No model-generated code is executed.
+The worker workspace is read-only. The designed-test scenario executes model-generated
+test code only in the separate opt-in isolated verifier.
 """
 import hashlib
 from contextlib import ExitStack
@@ -15,7 +16,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 from self_patch_smoke import verify_patch
-from self_code_fixture import EXPECTED, TARGET, verify_code_patch
+from self_code_fixture import EXPECTED, TARGET, verify_code_patch, parse_designed_test_patch
 
 
 def sha256(path):
@@ -35,8 +36,10 @@ def main():
     model = os.environ['OLLO_EVAL_MODEL']
     credential_env = os.environ.get('OLLO_EVAL_CREDENTIAL_ENV')
     scenario = os.environ.get('OLLO_EVAL_SCENARIO', 'manifest')
-    if scenario not in ('manifest', 'rust-test'):
+    if scenario not in ('manifest', 'rust-test', 'designed-test'):
         raise RuntimeError('unknown evaluation scenario')
+    if scenario == 'designed-test' and os.environ.get('OLLO_EVAL_VERIFY_ISOLATED') != '1':
+        raise RuntimeError('designed-test requires isolated verification')
     source = Path(__file__).resolve().parents[1]
     original = (source / 'Cargo.toml').read_bytes()
     with ExitStack() as stack:
@@ -78,7 +81,13 @@ def main():
             spec['prompt'] = ('Read /workspace/tests/provider.rs. Return only a valid unified git diff creating ' + TARGET +
                               ' with exactly the following content and no other changes. Do not use tools other than Read. '
                               'Do not use Markdown fences. Exact content follows:\n' + EXPECTED.decode())
+        if scenario == 'designed-test':
+            spec['prompt'] = ('Read /workspace/tests/provider.rs. Design a Rust integration test verifying that '
+                              'ollo::provider::parse_response rejects a response without choices. Return only a valid '
+                              'unified diff creating tests/ollo_self_host.rs, with no other file changes. '
+                              'Use serde_json::json. Start the diff with --- /dev/null followed by +++ b/tests/ollo_self_host.rs, then one @@ -0,0 +1,N @@ hunk with the correct line count. Do not use tools other than Read or Markdown fences.')
         failures = []
+        isolated_test = None
         for attempt in (1, 2):
             spec_path = root / f'spec-{attempt}.json'
             spec_path.write_text(json.dumps(spec))
@@ -93,35 +102,54 @@ def main():
             if not isinstance(proposal, str) or not proposal:
                 raise RuntimeError('worker did not provide a patch proposal')
             patch = root / f'proposal-{attempt}.patch'
-            patch.write_text(proposal)
+            # Normalize only an optional Markdown envelope and final line terminator.
+            patch_text = proposal
+            if patch_text.startswith('```diff\n') and patch_text.rstrip().endswith('\n```'):
+                patch_text = patch_text.rstrip()[8:-4]
+            patch.write_text(patch_text if patch_text.endswith('\n') else patch_text + '\n')
             try:
                 if scenario == 'manifest':
                     verify_patch(original, patch, root / f'verify-{attempt}')
-                else:
+                elif scenario == 'rust-test':
                     verify_code_patch(patch, root / f'verify-{attempt}')
+                else:
+                    parse_designed_test_patch(patch)
+                if os.environ.get('OLLO_EVAL_VERIFY_ISOLATED') == '1':
+                    completed = subprocess.run([sys.executable, str(source / 'tests/isolated_self_verify.py'), '--scenario', scenario, '--patch', str(patch)], text=True, capture_output=True, timeout=630)
+                    if completed.returncode:
+                        raise RuntimeError('isolated verification failed: ' + completed.stderr[-3000:])
+                    isolated_test = json.loads(completed.stdout)
+                    if isolated_test['status'] != 'passed':
+                        raise RuntimeError('isolated verification did not pass')
                 break
             except (RuntimeError, subprocess.CalledProcessError, OSError, ValueError) as error:
                 failures.append(str(error)[:500])
                 if attempt == 2:
-                    raise RuntimeError('both worker patch attempts failed verification: ' + '; '.join(failures)) from error
+                    raise RuntimeError('both worker patch attempts failed verification: ' + '; '.join(failures) + '; final proposal preview: ' + repr(proposal[:1200])) from error
                 if len(proposal.encode()) > 4096:
                     raise RuntimeError('unverified patch is too large to include in feedback') from error
                 spec['prompt'] += (' The independent verifier rejected the prior proposal: ' + failures[-1] +
-                                   '. Correct the patch and return only the revised unified diff, preserving the exact requested target and content. The previous untrusted proposal follows:\n' + proposal)
+                                   '. Correct the patch and return only the revised unified diff, preserving the requested target and requirements. The previous untrusted proposal follows:\n' + proposal)
         if ((workspace / 'Cargo.toml').read_bytes() != original or (source / 'Cargo.toml').read_bytes() != original
                 or (workspace / 'tests/provider.rs').read_bytes() != provider_test or (source / 'tests/provider.rs').read_bytes() != provider_test
                 or (workspace / TARGET).exists() or (source / TARGET).exists()):
             raise RuntimeError('worker or source files changed')
         calls = cli('calls', agent)
-        isolated_test = None
-        if os.environ.get('OLLO_EVAL_VERIFY_ISOLATED') == '1':
-            completed = subprocess.run([sys.executable, str(source / 'tests/isolated_self_verify.py'), '--scenario', scenario, '--patch', str(patch)], text=True, capture_output=True, timeout=330)
-            if completed.returncode:
-                raise RuntimeError('isolated verification failed: ' + completed.stderr[-4000:])
-            isolated_test = json.loads(completed.stdout)
-            if isolated_test['status'] != 'passed':
-                raise RuntimeError('isolated verification did not pass')
-        print(json.dumps({'status':'passed', 'scenario':scenario, 'worker_process_verified':False, 'checks':['isolated worker', 'exact approved worker', 'single patch target', 'git apply --check', 'exact fixture change', 'source and worker files unchanged'], 'isolated_test':isolated_test, 'attempts':attempt, 'previous_failures':failures, 'model_calls':len(calls), 'cost_usd':None}))
+        revision = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=source, check=True, text=True, capture_output=True).stdout.strip()
+        report = {'status':'passed', 'scenario':scenario, 'worker_process_verified':False,
+                  'model_requested':model, 'base_revision':revision, 'patch_sha256':sha256(patch),
+                  'checks':['isolated worker', 'exact approved worker', 'single patch target',
+                            'candidate independently checked', 'source and worker files unchanged'],
+                  'isolated_test':isolated_test, 'attempts':attempt, 'previous_failures':failures,
+                  'model_calls':len(calls), 'cost_usd':None}
+        artifact_dir = os.environ.get('OLLO_EVAL_ARTIFACT_DIR')
+        if artifact_dir:
+            # Create a new private directory; never overwrite or follow an existing path.
+            destination = Path(artifact_dir)
+            destination.mkdir(mode=0o700)
+            (destination / 'candidate.patch').write_bytes(patch.read_bytes())
+            (destination / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+        print(json.dumps(report))
 
 
 if __name__ == '__main__':

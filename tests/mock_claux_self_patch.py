@@ -15,7 +15,7 @@ from self_code_fixture import fixture_patch
 source = Path(__file__).resolve().parents[1]
 original = (source / 'Cargo.toml').read_text()
 scenario = os.environ.get('OLLO_EVAL_SCENARIO', 'manifest')
-patch = fixture_patch() if scenario == 'rust-test' else ''.join(difflib.unified_diff(original.splitlines(keepends=True), ('# Reviewed by Ollo.\n' + original).splitlines(keepends=True), fromfile='a/Cargo.toml', tofile='b/Cargo.toml'))
+patch = fixture_patch() if scenario in ('rust-test', 'designed-test') else ''.join(difflib.unified_diff(original.splitlines(keepends=True), ('# Reviewed by Ollo.\n' + original).splitlines(keepends=True), fromfile='a/Cargo.toml', tofile='b/Cargo.toml'))
 requests = []
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -27,7 +27,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         requests.append(request)
         n = len(requests)
         if n in (1, 3):
-            path = '/workspace/tests/provider.rs' if scenario == 'rust-test' else '/workspace/Cargo.toml'
+            path = '/workspace/tests/provider.rs' if scenario in ('rust-test', 'designed-test') else '/workspace/Cargo.toml'
             delta = {'tool_calls':[{'index':0, 'id':f'read-{n}', 'type':'function', 'function':{'name':'Read', 'arguments':json.dumps({'file_path':path})}}]}
             reason = 'tool_calls'
         else:
@@ -46,26 +46,33 @@ def main():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     state_parent = tempfile.TemporaryDirectory(prefix='ollo-test-state-parent-')
+    artifacts = tempfile.TemporaryDirectory(prefix='ollo-test-artifacts-')
     try:
         env = os.environ.copy()
         env['OLLO_EVAL_DB_DIR'] = state_parent.name
+        env['OLLO_EVAL_ARTIFACT_DIR'] = str(Path(artifacts.name) / 'result')
         env['OLLO_EVAL_ENDPOINT'] = f'http://127.0.0.1:{server.server_port}/v1/chat/completions'
         env['OLLO_EVAL_MODEL'] = 'scripted-fixture'
         env.pop('OLLO_EVAL_CREDENTIAL_ENV', None)
-        result = subprocess.run([sys.executable, str(source / 'tests/live_claux_self_patch.py')], env=env, text=True, capture_output=True, timeout=450)
+        result = subprocess.run([sys.executable, str(source / 'tests/live_claux_self_patch.py')], env=env, text=True, capture_output=True, timeout=800)
         if result.returncode:
             raise RuntimeError(result.stderr)
         report = json.loads(result.stdout)
         assert report['status'] == 'passed' and report['attempts'] == 2
         assert len(report['previous_failures']) == 1 and report['model_calls'] == 4
         assert not list(Path(state_parent.name).iterdir())
+        saved = Path(env['OLLO_EVAL_ARTIFACT_DIR'])
+        assert json.loads((saved / 'report.json').read_text()) == report
+        import hashlib
+        assert hashlib.sha256((saved / 'candidate.patch').read_bytes()).hexdigest() == report['patch_sha256']
+        assert report['model_requested'] == 'scripted-fixture' and len(report['base_revision']) == 40
         if env.get('OLLO_EVAL_VERIFY_ISOLATED') == '1':
             assert report['isolated_test']['status'] == 'passed'
             assert report['isolated_test']['tests_passed'] > 0
             assert report['isolated_test']['scenario'] == scenario
             assert report['isolated_test']['fixture_code_executed'] == (scenario == 'rust-test')
-            assert not report['isolated_test']['unreviewed_code_executed']
-            if scenario == 'rust-test':
+            assert report['isolated_test']['unreviewed_code_executed'] == (scenario == 'designed-test')
+            if scenario in ('rust-test', 'designed-test'):
                 assert report['isolated_test']['negative_control']['status'] == 'detected'
         assert len(requests) == 4
         assert 'verifier rejected' in json.dumps(requests[2]['messages']).lower()
@@ -75,6 +82,7 @@ def main():
         server.server_close()
         thread.join()
         state_parent.cleanup()
+        artifacts.cleanup()
 
 if __name__ == '__main__':
     main()
