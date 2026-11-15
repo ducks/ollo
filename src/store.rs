@@ -1240,6 +1240,107 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Record an operator-submitted report as an assertion, never as verified execution.
+    /// Only digests and bounded metadata are persisted; the report remains external.
+    pub fn record_worker_evidence(
+        &mut self,
+        agent: &str,
+        action: &str,
+        report: &[u8],
+    ) -> Result<bool> {
+        ensure!(
+            !report.is_empty() && report.len() <= 1024 * 1024,
+            "invalid report size"
+        );
+        let value: Value = serde_json::from_slice(report).context("invalid report JSON")?;
+        let object = value.as_object().context("report must be a JSON object")?;
+        let status = object
+            .get("status")
+            .and_then(Value::as_str)
+            .context("report status missing")?;
+        ensure!(
+            matches!(status, "passed" | "failed" | "inconclusive"),
+            "invalid report status"
+        );
+        let verifier = object
+            .get("verifier")
+            .and_then(Value::as_str)
+            .context("verifier missing")?;
+        ensure!(
+            !verifier.is_empty()
+                && verifier.len() <= 128
+                && verifier
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b)),
+            "invalid verifier identifier"
+        );
+        let proposal_hash = object
+            .get("proposal_sha256")
+            .and_then(Value::as_str)
+            .context("proposal hash missing")?;
+        let patch_hash = object
+            .get("patch_sha256")
+            .and_then(Value::as_str)
+            .context("patch hash missing")?;
+        for hash in [proposal_hash, patch_hash] {
+            ensure!(
+                hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "invalid digest"
+            );
+        }
+        ensure!(
+            object.get("action_id").and_then(Value::as_str) == Some(action),
+            "report action mismatch"
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (tool, state, outcome, action_hash): (String, String, Option<String>, String) = tx
+            .query_row(
+                "SELECT tool,status,outcome,action_hash FROM actions WHERE agent_id=?1 AND id=?2",
+                params![agent, action],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .context("worker action not found")?;
+        ensure!(
+            tool == "claux.worker" && state == "succeeded",
+            "worker action did not succeed"
+        );
+        let result: Value =
+            serde_json::from_str(outcome.as_deref().context("worker outcome missing")?)?;
+        ensure!(
+            result["verified"] == false && result["exit_code"] == 0,
+            "worker outcome is not an unverified success"
+        );
+        let output: Value =
+            serde_json::from_str(result["output"].as_str().context("worker output missing")?)?;
+        let proposal = output["result"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .context("worker proposal missing")?;
+        ensure!(
+            format!("{:x}", Sha256::digest(proposal.as_bytes())) == proposal_hash,
+            "proposal hash does not match worker output"
+        );
+        let report_hash = format!("{:x}", Sha256::digest(report));
+        let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE agent_id=?1 AND kind='worker_evidence_submitted' AND json_extract(data,'$.action_id')=?2 AND json_extract(data,'$.report_sha256')=?3)", params![agent,action,report_hash], |r| r.get(0))?;
+        if !existing {
+            event(
+                &tx,
+                agent,
+                "worker_evidence_submitted",
+                json!({"action_id":action,"action_hash":action_hash,
+                "source":"operator_submitted", "status":status,"verifier":verifier,"proposal_sha256":proposal_hash,
+                "patch_sha256":patch_hash,"report_sha256":report_hash,"report_bytes":report.len()}),
+            )?;
+        }
+        tx.commit()?;
+        Ok(!existing)
+    }
+
     /// Operator-owned capability grants invalidate all previous approvals.
     pub fn grant(&mut self, agent: &str, tool: &str) -> Result<()> {
         ensure!(!tool.is_empty() && tool.len() <= 128, "invalid tool name");

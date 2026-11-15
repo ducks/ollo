@@ -65,7 +65,17 @@ def main():
         assert json.loads((saved / 'report.json').read_text()) == report
         import hashlib
         assert hashlib.sha256((saved / 'candidate.patch').read_bytes()).hexdigest() == report['patch_sha256']
+        assert hashlib.sha256((saved / 'verifier-report.json').read_bytes()).hexdigest() == report['operator_evidence']['report_sha256']
+        evidence = json.loads((saved / 'verifier-report.json').read_text())
+        assert evidence['action_id'] == report['verified_action_id'] and evidence['status'] == 'passed'
+        assert evidence['patch_sha256'] == report['patch_sha256']
         assert report['model_requested'] == 'scripted-fixture' and len(report['base_revision']) == 40
+        assert len(report['worker_actions']) == 2
+        assert report['verified_action_id'] == report['worker_actions'][-1]['action_id']
+        assert len({action['action_id'] for action in report['worker_actions']}) == 2
+        assert all(len(action['action_hash']) == 64 for action in report['worker_actions'])
+        assert len(report['claux_sha256']) == len(report['gate_sha256']) == 64
+        assert len(report['manifest_sha256']) == len(report['provider_test_sha256']) == 64
         if env.get('OLLO_EVAL_VERIFY_ISOLATED') == '1':
             assert report['isolated_test']['status'] == 'passed'
             assert report['isolated_test']['tests_passed'] > 0

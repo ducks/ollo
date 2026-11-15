@@ -91,6 +91,13 @@ enum Command {
         #[arg(long)]
         spec: PathBuf,
     },
+    /// Record an operator-submitted external verification report for a worker.
+    WorkerEvidence {
+        agent: String,
+        action: String,
+        #[arg(long)]
+        report: PathBuf,
+    },
     /// List the local proof-of-concept capability providers.
     CapabilityList,
     /// Bind an existing agent's workspace identity after migration or replacement.
@@ -552,6 +559,15 @@ async fn main() -> Result<()> {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
+        }
+        Command::WorkerEvidence { agent, action, report } => {
+            use std::io::Read;
+            let file = std::fs::File::open(report)?;
+            anyhow::ensure!(file.metadata()?.is_file(), "report must be a regular file");
+            let mut bytes = Vec::new();
+            file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+            let recorded = store.record_worker_evidence(&agent, &action, &bytes)?;
+            json!({"recorded":recorded,"source":"operator_submitted","action_id":action})
         }
         Command::PinWorkspace { agent } => {
             store.pin_workspace(&agent)?;
