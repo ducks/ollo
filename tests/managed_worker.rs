@@ -42,7 +42,7 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
                 max_output_tokens: 16384,
                 timeout_seconds: 10,
             },
-            3,
+            4,
         )
         .unwrap();
     store.grant(&agent, "claux.worker").unwrap();
@@ -62,9 +62,52 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
         max_gate_calls: 2,
         allow_workspace_read: true,
     };
-    let parent = store
-        .propose(&agent, "claux.worker", serde_json::to_value(&spec).unwrap())
+    struct Delegate;
+    impl ollo::supervisor::ModelDriver for Delegate {
+        fn complete<'a>(
+            &'a mut self,
+            _: &'a ProviderConfig,
+            _: &'a [Value],
+            tools: &'a [Value],
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = anyhow::Result<ollo::provider::ModelReply>> + 'a>,
+        > {
+            assert!(tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "request_worker"));
+            Box::pin(async {
+                Ok(ollo::provider::ModelReply {
+                    model: Some("fixture-model".into()),
+                    content: None,
+                    tool_calls: vec![ollo::provider::ToolCall {
+                        id: "delegate".into(),
+                        name: "request_worker".into(),
+                        arguments: json!({"prompt":"Read Cargo.toml and propose a patch adding a first-line comment."}),
+                    }],
+                    finish_reason: Some("tool_calls".into()),
+                    usage: None,
+                })
+            })
+        }
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let template = serde_json::to_value(&spec).unwrap();
+    let proposal = runtime
+        .block_on(ollo::supervisor::run(
+            &mut store,
+            &agent,
+            &mut Delegate,
+            ollo::supervisor::Options {
+                max_steps: 1,
+                wait: false,
+                allow_workers: true,
+                worker_template: Some(&template),
+                max_idle: Duration::from_secs(2),
+            },
+        ))
         .unwrap();
+    assert_eq!(proposal.reason, "approval_required");
+    let parent = proposal.action_id.unwrap();
     let hash = store.actions(&agent).unwrap()[0]["action_hash"]
         .as_str()
         .unwrap()
@@ -130,6 +173,7 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
                 max_steps: 1,
                 wait: false,
                 allow_workers: true,
+                worker_template: None,
                 max_idle: Duration::from_secs(2),
             },
         ))
@@ -150,6 +194,12 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
         .contains("denied"));
     assert_eq!(result["exit_code"], 0);
     assert_eq!(result["verified"], false);
+    let context = store.agent_context(&agent).unwrap();
+    assert!(context.iter().any(|message| message["role"] == "tool"
+        && message["tool_call_id"] == "delegate"
+        && message["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("verified"))));
     let worker_output: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
     let patch = worker_output["result"].as_str().unwrap();
     let verification = tempfile::tempdir().unwrap();
@@ -186,7 +236,7 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
         manifest
     );
     assert!(!workspace.join("no-file").exists());
-    assert_eq!(store.model_calls(&agent).unwrap().len(), 3);
+    assert_eq!(store.model_calls(&agent).unwrap().len(), 4);
     let children = store.claux_children(&agent, &parent).unwrap();
     assert_eq!(children[0]["tool"], "Read");
     assert_eq!(children[0]["decision"], "allowed");

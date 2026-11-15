@@ -55,6 +55,10 @@ enum Command {
         /// Permit execution of separately approved experimental Claux workers.
         #[arg(long)]
         allow_workers: bool,
+        /// Operator-selected worker JSON template; only its prompt is model-supplied.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[arg(long, requires = "allow_workers")]
+        worker_template: Option<PathBuf>,
         /// Wait for approvals, timers, and explicitly signaled events.
         #[arg(long)]
         wait: bool,
@@ -490,12 +494,19 @@ async fn main() -> Result<()> {
             max_steps,
             wait,
             allow_workers,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            worker_template,
             idle_timeout_seconds,
         } => {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let worker_template = worker_template.as_deref().map(load_worker_spec).transpose()?.map(serde_json::to_value).transpose()?;
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            let worker_template: Option<serde_json::Value> = None;
             let options = ollo::supervisor::Options {
                 max_steps,
                 wait,
                 allow_workers,
+                worker_template: worker_template.as_ref(),
                 max_idle: std::time::Duration::from_secs(idle_timeout_seconds),
             };
             serde_json::to_value(
