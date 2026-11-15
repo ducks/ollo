@@ -37,6 +37,8 @@ impl ModelDriver for LiveModel {
 pub struct Options {
     pub max_steps: u32,
     pub wait: bool,
+    /// Permit the explicitly approved experimental local worker to run.
+    pub allow_workers: bool,
     pub max_idle: Duration,
 }
 #[derive(Debug, Serialize)]
@@ -238,6 +240,23 @@ pub async fn run<M: ModelDriver>(
                     WRITE_NEW_TOOL => store
                         .execute_workspace_write_new(agent_id, &action)
                         .map(|_| ()),
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    "claux.worker" if options.allow_workers => {
+                        let spec: crate::managed_worker::LaunchSpec =
+                            serde_json::from_value(approved[0]["args"].clone())?;
+                        match crate::managed_worker::start(store, agent_id, &action, &spec) {
+                            Ok(mut worker) => loop {
+                                match worker.poll(store).await {
+                                    Ok(Some(_)) => break Ok(()),
+                                    Ok(None) => tokio::time::sleep(Duration::from_millis(10)).await,
+                                    Err(error) => break Err(error),
+                                }
+                            },
+                            Err(error) => {
+                                return Err(error.context("failed to start approved worker"))
+                            }
+                        }
+                    }
                     _ => {
                         return Ok(report(
                             agent_id,

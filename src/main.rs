@@ -52,6 +52,9 @@ enum Command {
         agent: String,
         #[arg(long, default_value_t = 32)]
         max_steps: u32,
+        /// Permit execution of separately approved experimental Claux workers.
+        #[arg(long)]
+        allow_workers: bool,
         /// Wait for approvals, timers, and explicitly signaled events.
         #[arg(long)]
         wait: bool,
@@ -486,11 +489,13 @@ async fn main() -> Result<()> {
             agent,
             max_steps,
             wait,
+            allow_workers,
             idle_timeout_seconds,
         } => {
             let options = ollo::supervisor::Options {
                 max_steps,
                 wait,
+                allow_workers,
                 max_idle: std::time::Duration::from_secs(idle_timeout_seconds),
             };
             serde_json::to_value(

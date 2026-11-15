@@ -52,6 +52,7 @@ pub async fn run<M: ModelDriver>(
                 supervisor::Options {
                     max_steps: 1,
                     wait: false,
+                    allow_workers: false,
                     max_idle,
                 },
             )

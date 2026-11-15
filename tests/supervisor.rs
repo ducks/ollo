@@ -58,6 +58,7 @@ fn options() -> Options {
     Options {
         max_steps: 20,
         wait: false,
+        allow_workers: false,
         max_idle: Duration::from_secs(2),
     }
 }
@@ -834,4 +835,31 @@ async fn scheduler_rejects_ungranted_or_unbounded_requests() {
         assert_eq!(result.reason, "review_required");
         assert!(store.actions(&agent).unwrap().is_empty());
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn worker_dispatch_requires_opt_in_and_exact_approval() {
+    let (_root, mut store, agent) = setup(2);
+    store.grant(&agent, "claux.worker").unwrap();
+    let action = store.propose(&agent, "claux.worker", json!({})).unwrap();
+    let mut model = Script::new(vec![]);
+    let mut enabled = options();
+    enabled.allow_workers = true;
+    let pending = supervisor::run(&mut store, &agent, &mut model, enabled)
+        .await
+        .unwrap();
+    assert_eq!(pending.reason, "approval_required");
+    assert_eq!(pending.action_id.as_deref(), Some(action.as_str()));
+    approve(&mut store, &agent, &action);
+    let disabled = supervisor::run(&mut store, &agent, &mut model, options())
+        .await
+        .unwrap();
+    assert_eq!(disabled.reason, "unsupported_action");
+    assert_eq!(store.actions(&agent).unwrap()[0]["status"], "approved");
+    assert!(supervisor::run(&mut store, &agent, &mut model, enabled)
+        .await
+        .is_err());
+    assert_eq!(store.actions(&agent).unwrap()[0]["status"], "approved");
+    assert!(model.seen.is_empty());
 }
