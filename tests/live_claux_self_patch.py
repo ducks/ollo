@@ -88,13 +88,22 @@ def main():
                               'Use serde_json::json. Start the diff with --- /dev/null followed by +++ b/tests/ollo_self_host.rs, then one @@ -0,0 +1,N @@ hunk with the correct line count. Do not use tools other than Read or Markdown fences.')
         failures = []
         isolated_test = None
+        action_records = []
         for attempt in (1, 2):
             spec_path = root / f'spec-{attempt}.json'
             spec_path.write_text(json.dumps(spec))
             action = cli('worker-request', agent, '--spec', str(spec_path))['action_id']
             record = next(item for item in cli('actions', agent) if item['id'] == action)
             cli('approve', agent, action, '--action-hash', record['action_hash'], '--expires-at', '4102444800')
-            result = cli('worker-execute', agent, action, '--spec', str(spec_path), timeout=150)
+            supervisor = cli('supervise', agent, '--allow-workers', '--max-steps', '1', timeout=150)
+            if supervisor['reason'] != 'step_limit' or supervisor['steps'] != 1:
+                raise RuntimeError('supervisor did not complete exactly one worker action')
+            completed_action = next(item for item in cli('actions', agent) if item['id'] == action)
+            if (completed_action['status'] != 'succeeded' or completed_action['action_hash'] != record['action_hash']
+                    or completed_action['args'] != spec):
+                raise RuntimeError('journaled worker action does not match the approved request')
+            result = json.loads(completed_action['outcome'])
+            action_records.append({'action_id':action, 'action_hash':record['action_hash']})
             if result['exit_code'] != 0 or result['verified'] is not False:
                 raise RuntimeError('worker did not return an unverified successful process result')
             output = json.loads(result['output'])
@@ -138,7 +147,11 @@ def main():
         revision = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=source, check=True, text=True, capture_output=True).stdout.strip()
         report = {'status':'passed', 'scenario':scenario, 'worker_process_verified':False,
                   'model_requested':model, 'base_revision':revision, 'patch_sha256':sha256(patch),
-                  'checks':['isolated worker', 'exact approved worker', 'single patch target',
+                  'agent_id':agent, 'worker_actions':action_records,
+                  'verified_action_id':action, 'claux_sha256':spec['claux_sha256'], 'gate_sha256':spec['gate_sha256'],
+                  'manifest_sha256':hashlib.sha256(original).hexdigest(),
+                  'provider_test_sha256':hashlib.sha256(provider_test).hexdigest(),
+                  'checks':['supervised isolated worker', 'exact approved and journaled worker', 'single patch target',
                             'candidate independently checked', 'source and worker files unchanged'],
                   'isolated_test':isolated_test, 'attempts':attempt, 'previous_failures':failures,
                   'model_calls':len(calls), 'cost_usd':None}
