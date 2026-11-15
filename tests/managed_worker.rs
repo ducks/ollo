@@ -200,6 +200,10 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
         && message["content"]
             .as_str()
             .is_some_and(|text| text.contains("verified"))));
+    assert!(context.iter().any(|message| message["role"] == "tool"
+        && message["content"]
+            .as_str()
+            .is_some_and(|text| text.contains(&parent))));
     let worker_output: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
     let patch = worker_output["result"].as_str().unwrap();
     let verification = tempfile::tempdir().unwrap();

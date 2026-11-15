@@ -98,6 +98,13 @@ enum Command {
         #[arg(long)]
         report: PathBuf,
     },
+    /// Check the structure of a journaled worker's single-new-file patch.
+    WorkerPatchCheck {
+        agent: String,
+        action: String,
+        #[arg(long)]
+        target: String,
+    },
     /// List the local proof-of-concept capability providers.
     CapabilityList,
     /// Bind an existing agent's workspace identity after migration or replacement.
@@ -485,6 +492,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let mut store = Store::open(&cli.db)?;
+    let mut patch_check_failed = false;
     let result: Result<Value> = async {
     Ok(match cli.command {
         Command::Observe { .. } => unreachable!("observe handled before opening the database"),
@@ -569,6 +577,11 @@ async fn main() -> Result<()> {
             let recorded = store.record_worker_evidence(&agent, &action, &bytes)?;
             json!({"recorded":recorded,"source":"operator_submitted","action_id":action})
         }
+        Command::WorkerPatchCheck { agent, action, target } => {
+            let check = store.check_worker_patch(&agent, &action, &target)?;
+            patch_check_failed = check["status"] != "passed";
+            check
+        },
         Command::PinWorkspace { agent } => {
             store.pin_workspace(&agent)?;
             json!({"pinned":true})
@@ -751,6 +764,7 @@ async fn main() -> Result<()> {
     }.await;
     let result = result.map_err(|error| store.annotate_sqlite_error(error))?;
     println!("{}", serde_json::to_string_pretty(&result)?);
+    anyhow::ensure!(!patch_check_failed, "worker patch check failed");
     Ok(())
 }
 

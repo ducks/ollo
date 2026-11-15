@@ -76,6 +76,10 @@ def main():
         assert all(len(action['action_hash']) == 64 for action in report['worker_actions'])
         assert len(report['claux_sha256']) == len(report['gate_sha256']) == 64
         assert len(report['manifest_sha256']) == len(report['provider_test_sha256']) == 64
+        if scenario in ('rust-test', 'designed-test'):
+            assert report['runtime_patch_check']['status'] == 'passed'
+            assert report['runtime_patch_check']['action_id'] == report['verified_action_id']
+            assert not report['runtime_patch_check']['code_executed']
         if env.get('OLLO_EVAL_VERIFY_ISOLATED') == '1':
             assert report['isolated_test']['status'] == 'passed'
             assert report['isolated_test']['tests_passed'] > 0
