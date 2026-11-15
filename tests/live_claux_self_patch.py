@@ -155,12 +155,30 @@ def main():
                             'candidate independently checked', 'source and worker files unchanged'],
                   'isolated_test':isolated_test, 'attempts':attempt, 'previous_failures':failures,
                   'model_calls':len(calls), 'cost_usd':None}
+        evidence = {'action_id':action, 'status':'passed',
+                    'verifier':'isolated-self-verify.v1' if isolated_test is not None else 'fixture-patch-verifier.v1',
+                    'proposal_sha256':hashlib.sha256(proposal.encode('utf-8')).hexdigest(),
+                    'patch_sha256':report['patch_sha256'], 'scenario':scenario,
+                    'isolated_test':isolated_test}
+        evidence_bytes = (json.dumps(evidence, sort_keys=True) + '\n').encode()
+        evidence_path = root / 'verifier-report.json'
+        evidence_path.write_bytes(evidence_bytes)
+        evidence_result = cli('worker-evidence', agent, action, '--report', str(evidence_path))
+        if evidence_result['recorded'] is not True or evidence_result['source'] != 'operator_submitted':
+            raise RuntimeError('worker evidence was not recorded')
+        evidence_digest = hashlib.sha256(evidence_bytes).hexdigest()
+        events = cli('logs', agent)
+        records = [item['data'] for item in events if item['kind'] == 'worker_evidence_submitted']
+        if len(records) != 1 or records[0]['action_id'] != action or records[0]['report_sha256'] != evidence_digest:
+            raise RuntimeError('worker evidence journal entry does not match report')
+        report['operator_evidence'] = {'source':'operator_submitted', 'report_sha256':evidence_digest}
         artifact_dir = os.environ.get('OLLO_EVAL_ARTIFACT_DIR')
         if artifact_dir:
             # Create a new private directory; never overwrite or follow an existing path.
             destination = Path(artifact_dir)
             destination.mkdir(mode=0o700)
             (destination / 'candidate.patch').write_bytes(patch.read_bytes())
+            (destination / 'verifier-report.json').write_bytes(evidence_bytes)
             (destination / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
         print(json.dumps(report))
 

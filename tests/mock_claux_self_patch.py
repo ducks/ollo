@@ -65,6 +65,10 @@ def main():
         assert json.loads((saved / 'report.json').read_text()) == report
         import hashlib
         assert hashlib.sha256((saved / 'candidate.patch').read_bytes()).hexdigest() == report['patch_sha256']
+        assert hashlib.sha256((saved / 'verifier-report.json').read_bytes()).hexdigest() == report['operator_evidence']['report_sha256']
+        evidence = json.loads((saved / 'verifier-report.json').read_text())
+        assert evidence['action_id'] == report['verified_action_id'] and evidence['status'] == 'passed'
+        assert evidence['patch_sha256'] == report['patch_sha256']
         assert report['model_requested'] == 'scripted-fixture' and len(report['base_revision']) == 40
         assert len(report['worker_actions']) == 2
         assert report['verified_action_id'] == report['worker_actions'][-1]['action_id']
