@@ -98,12 +98,14 @@ enum Command {
         #[arg(long)]
         report: PathBuf,
     },
-    /// Check the structure of a journaled worker's single-new-file patch.
+    /// Check the structure of a journaled worker's single-file patch.
     WorkerPatchCheck {
         agent: String,
         action: String,
         #[arg(long)]
         target: String,
+        #[arg(long, default_value = "new_file", value_parser = ["new_file", "edit"])]
+        kind: String,
     },
     /// List the local proof-of-concept capability providers.
     CapabilityList,
@@ -577,8 +579,9 @@ async fn main() -> Result<()> {
             let recorded = store.record_worker_evidence(&agent, &action, &bytes)?;
             json!({"recorded":recorded,"source":"operator_submitted","action_id":action})
         }
-        Command::WorkerPatchCheck { agent, action, target } => {
-            let check = store.check_worker_patch(&agent, &action, &target)?;
+        Command::WorkerPatchCheck { agent, action, target, kind } => {
+            let kind = if kind == "edit" { ollo::patch_check::CheckKind::Edit } else { ollo::patch_check::CheckKind::NewFile };
+            let check = store.check_worker_patch_kind(&agent, &action, &target, kind)?;
             patch_check_failed = check["status"] != "passed";
             check
         },

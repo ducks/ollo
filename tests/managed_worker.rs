@@ -42,7 +42,7 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
                 max_output_tokens: 16384,
                 timeout_seconds: 10,
             },
-            4,
+            7,
         )
         .unwrap();
     store.grant(&agent, "claux.worker").unwrap();
@@ -247,6 +247,134 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
     assert_eq!(children[1]["tool"], "Write");
     assert_eq!(children[1]["decision"], "denied");
     assert_eq!(store.actions(&agent).unwrap()[0]["status"], "succeeded");
+
+    // The parent can request a check of that exact result. This fixture's patch
+    // modifies an existing file, so the single-new-file check must fail.
+    store.grant(&agent, ollo::patch_check::TOOL).unwrap();
+    struct RequestCheck(String, bool);
+    impl ollo::supervisor::ModelDriver for RequestCheck {
+        fn complete<'a>(
+            &'a mut self,
+            _: &'a ProviderConfig,
+            messages: &'a [Value],
+            tools: &'a [Value],
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = anyhow::Result<ollo::provider::ModelReply>> + 'a>,
+        > {
+            assert!(messages.iter().any(|m| m["role"] == "tool"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(&self.0))));
+            assert!(tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "worker_patch_check"));
+            let action = self.0.clone();
+            let kind = if self.1 { "edit" } else { "new_file" };
+            Box::pin(async move {
+                Ok(ollo::provider::ModelReply {
+                    model: Some("fixture-model".into()),
+                    content: None,
+                    tool_calls: vec![ollo::provider::ToolCall {
+                        id: "check".into(),
+                        name: "worker_patch_check".into(),
+                        arguments: json!({"action_id":action,"target":"Cargo.toml","kind":kind}),
+                    }],
+                    finish_reason: Some("tool_calls".into()),
+                    usage: None,
+                })
+            })
+        }
+    }
+    let options = ollo::supervisor::Options {
+        max_steps: 1,
+        wait: false,
+        allow_workers: false,
+        worker_template: None,
+        max_idle: Duration::from_secs(2),
+    };
+    let requested = runtime
+        .block_on(ollo::supervisor::run(
+            &mut store,
+            &agent,
+            &mut RequestCheck(parent.clone(), false),
+            options,
+        ))
+        .unwrap();
+    assert_eq!(requested.reason, "approval_required");
+    let check = requested.action_id.unwrap();
+    let hash = store
+        .actions(&agent)
+        .unwrap()
+        .into_iter()
+        .find(|a| a["id"] == check)
+        .unwrap()["action_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store.decide(&agent, &check, &hash, true, i64::MAX).unwrap();
+    let completed = runtime
+        .block_on(ollo::supervisor::run(
+            &mut store,
+            &agent,
+            &mut RequestCheck(parent.clone(), false),
+            options,
+        ))
+        .unwrap();
+    assert_eq!(completed.reason, "step_limit");
+    let check_action = store
+        .actions(&agent)
+        .unwrap()
+        .into_iter()
+        .find(|a| a["id"] == check)
+        .unwrap();
+    assert_eq!(check_action["status"], "failed_known");
+    let context = store.agent_context(&agent).unwrap();
+    assert!(context.last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .contains("wrong_file_headers"));
+
+    let requested = runtime
+        .block_on(ollo::supervisor::run(
+            &mut store,
+            &agent,
+            &mut RequestCheck(parent.clone(), true),
+            options,
+        ))
+        .unwrap();
+    assert_eq!(requested.reason, "approval_required");
+    let edit_check = requested.action_id.unwrap();
+    let hash = store
+        .actions(&agent)
+        .unwrap()
+        .into_iter()
+        .find(|a| a["id"] == edit_check)
+        .unwrap()["action_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store
+        .decide(&agent, &edit_check, &hash, true, i64::MAX)
+        .unwrap();
+    let completed = runtime
+        .block_on(ollo::supervisor::run(
+            &mut store,
+            &agent,
+            &mut RequestCheck(parent.clone(), true),
+            options,
+        ))
+        .unwrap();
+    assert_eq!(completed.reason, "step_limit");
+    let edit = store
+        .actions(&agent)
+        .unwrap()
+        .into_iter()
+        .find(|a| a["id"] == edit_check)
+        .unwrap();
+    assert_eq!(edit["status"], "succeeded");
+    let result: Value = serde_json::from_str(edit["outcome"].as_str().unwrap()).unwrap();
+    assert_eq!(result["check"], "single_file_edit_patch.v1");
+    assert_eq!(result["code_executed"], false);
 
     // A second approved worker is stopped before it can finish. It must not
     // be reported as successful or silently replayed.

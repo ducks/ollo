@@ -88,6 +88,7 @@ def main():
             assert report['isolated_test']['unreviewed_code_executed'] == (scenario == 'designed-test')
             if scenario in ('rust-test', 'designed-test'):
                 assert report['isolated_test']['negative_control']['status'] == 'detected'
+                assert report['isolated_test']['negative_control']['fresh_build'] is True
         assert len(requests) == 4
         assert 'verifier rejected' in json.dumps(requests[2]['messages']).lower()
         print('PASS: separately approved isolated workers repaired a rejected patch; the independent verifier accepted the second.')
