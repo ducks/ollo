@@ -88,6 +88,7 @@ def main():
                               'Use serde_json::json. Start the diff with --- /dev/null followed by +++ b/tests/ollo_self_host.rs, then one @@ -0,0 +1,N @@ hunk with the correct line count. Do not use tools other than Read or Markdown fences.')
         failures = []
         isolated_test = None
+        runtime_patch_check = None
         action_records = []
         for attempt in (1, 2):
             spec_path = root / f'spec-{attempt}.json'
@@ -120,8 +121,10 @@ def main():
                 if scenario == 'manifest':
                     verify_patch(original, patch, root / f'verify-{attempt}')
                 elif scenario == 'rust-test':
+                    runtime_patch_check = cli('worker-patch-check', agent, action, '--target', TARGET)
                     verify_code_patch(patch, root / f'verify-{attempt}')
                 else:
+                    runtime_patch_check = cli('worker-patch-check', agent, action, '--target', TARGET)
                     parse_designed_test_patch(patch)
                 if os.environ.get('OLLO_EVAL_VERIFY_ISOLATED') == '1':
                     completed = subprocess.run([sys.executable, str(source / 'tests/isolated_self_verify.py'), '--scenario', scenario, '--patch', str(patch)], text=True, capture_output=True, timeout=630)
@@ -153,7 +156,7 @@ def main():
                   'provider_test_sha256':hashlib.sha256(provider_test).hexdigest(),
                   'checks':['supervised isolated worker', 'exact approved and journaled worker', 'single patch target',
                             'candidate independently checked', 'source and worker files unchanged'],
-                  'isolated_test':isolated_test, 'attempts':attempt, 'previous_failures':failures,
+                  'runtime_patch_check':runtime_patch_check, 'isolated_test':isolated_test, 'attempts':attempt, 'previous_failures':failures,
                   'model_calls':len(calls), 'cost_usd':None}
         evidence = {'action_id':action, 'status':'passed',
                     'verifier':'isolated-self-verify.v1' if isolated_test is not None else 'fixture-patch-verifier.v1',

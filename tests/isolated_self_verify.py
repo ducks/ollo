@@ -54,6 +54,18 @@ def run_bounded(command):
                                        outputs[1].decode('utf-8', 'replace'))
 
 
+def with_fresh_build(command, old_build, new_build):
+    """Replace exactly the disposable build mount, failing closed on ambiguity."""
+    matches = [i for i in range(1, len(command) - 1)
+               if command[i - 1] == '--bind' and command[i] == str(old_build)
+               and command[i + 1] == '/build']
+    if len(matches) != 1 or old_build == new_build:
+        raise RuntimeError('cannot safely replace build mount')
+    updated = command.copy()
+    updated[matches[0]] = str(new_build)
+    return updated
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--patch', type=Path, help='candidate patch; defaults to a scripted fixture')
@@ -104,7 +116,7 @@ def main():
                 raise RuntimeError('fixture target already exists in committed checkout')
             (checkout / TARGET).write_bytes(candidate)
             test_target = 'ollo_self_host'
-        build = root / 'build'
+        build = root / 'baseline-build'
         build.mkdir()
         command = [
             '/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--new-session',
@@ -128,6 +140,9 @@ def main():
         summary = re.search(r'test result: ok\. (\d+) passed; 0 failed;', result.stdout)
         if summary is None or int(summary.group(1)) == 0:
             raise RuntimeError('test process exited without any passing tests')
+        passing_tests = set(re.findall(r'^test (.+) \.\.\. ok$', result.stdout, re.MULTILINE))
+        if len(passing_tests) != int(summary.group(1)):
+            raise RuntimeError('could not identify every passing test')
         negative_control = None
         if args.scenario in ('rust-test', 'designed-test'):
             # Fixed mutation only: verify that the proposed test detects an
@@ -142,12 +157,19 @@ def main():
                         'tool_calls: vec![], finish_reason: Some("stop".into()), usage: None });\n'
                         '    }\n')
             provider.write_text(provider_source.replace(marker, marker + mutation, 1))
-            mutant = run_bounded(command)
+            # Generated code can write to the build directory. Give the mutant a
+            # fresh build, so state left by the first run cannot affect it.
+            mutant_build = root / 'mutant-build'
+            mutant_build.mkdir()
+            mutant_command = with_fresh_build(command, build, mutant_build)
+            mutant = run_bounded(mutant_command)
             failed = re.findall(r'^test (.+) \.\.\. FAILED$', mutant.stdout, re.MULTILINE)
             failed_summary = re.search(r'test result: FAILED\. \d+ passed; (\d+) failed;', mutant.stdout)
-            if mutant.returncode != 101 or not failed or not failed_summary or int(failed_summary.group(1)) < 1:
+            if (mutant.returncode != 101 or not failed or not failed_summary
+                    or int(failed_summary.group(1)) != len(failed)
+                    or not set(failed).issubset(passing_tests)):
                 raise RuntimeError('negative control did not fail a test: ' + (mutant.stdout + mutant.stderr)[-2000:])
-            negative_control = {'status':'detected', 'tests':failed, 'exit_code':mutant.returncode}
+            negative_control = {'status':'detected', 'tests':failed, 'exit_code':mutant.returncode, 'fresh_build':True}
         if (source / 'Cargo.toml').read_bytes() != original:
             raise RuntimeError('source manifest changed during verification')
         if (source / 'src/provider.rs').read_bytes() != source_provider_before:

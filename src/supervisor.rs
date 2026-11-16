@@ -249,6 +249,9 @@ pub async fn run<M: ModelDriver>(
                 }
                 let tool = approved[0]["tool"].as_str().expect("journal action tool");
                 let result = match tool {
+                    crate::patch_check::TOOL => store
+                        .execute_worker_patch_check(agent_id, &action)
+                        .map(|_| ()),
                     LIST_TOOL => store.execute_workspace_list(agent_id, &action).map(|_| ()),
                     READ_TOOL => store.execute_workspace_read(agent_id, &action).map(|_| ()),
                     WRITE_NEW_TOOL => store

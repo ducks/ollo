@@ -26,6 +26,9 @@ pub fn tool_schemas_with_worker(grants: &[String], worker_available: bool) -> Ve
         tools.push(json!({"type":"function","function":{"name":"schedule_timer","description":"Sleep before continuing, from one second to seven days.","parameters":{"type":"object","properties":{"seconds":{"type":"integer","minimum":1,"maximum":604800}},"required":["seconds"],"additionalProperties":false}}}));
         tools.push(json!({"type":"function","function":{"name":"schedule_event","description":"Wait for an explicitly signaled named event.","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}}}));
     }
+    if grants.iter().any(|g| g == crate::patch_check::TOOL) {
+        tools.push(json!({"type":"function","function":{"name":"worker_patch_check","description":"Request a structural check of a previous worker patch. It checks only the structure of one new-file or existing-file edit patch and does not apply it or run code or tests. Requires operator approval.","parameters":{"type":"object","properties":{"action_id":{"type":"string"},"target":{"type":"string"},"kind":{"type":"string","enum":["new_file","edit"]}},"required":["action_id","target"],"additionalProperties":false}}}));
+    }
     if worker_available && grants.iter().any(|g| g == "claux.worker") {
         tools.push(json!({"type":"function","function":{"name":"request_worker","description":"Request an isolated coding worker for a bounded task. The operator selects its configuration and must approve the exact request.","parameters":{"type":"object","properties":{"prompt":{"type":"string","minLength":1,"maxLength":8192}},"required":["prompt"],"additionalProperties":false}}}));
     }

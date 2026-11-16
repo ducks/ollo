@@ -877,7 +877,7 @@ impl Store {
                         "previous action has not reached a known outcome"
                     );
                     messages.push(json!({"role":"assistant","content":reply.content,"tool_calls":[{"id":call.id,"type":"function","function":{"name":call.name,"arguments":serde_json::to_string(&call.arguments)?}}]}));
-                    messages.push(json!({"role":"tool","tool_call_id":call.id,"content":serde_json::to_string(&json!({"status":status,"outcome":outcome}))?}));
+                    messages.push(json!({"role":"tool","tool_call_id":call.id,"content":serde_json::to_string(&json!({"action_id":action_id,"status":status,"outcome":outcome}))?}));
                     messages
                 } else {
                     let has_feedback: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE agent_id=?1 AND kind='review_feedback' AND json_extract(data,'$.call_id')=?2)", params![agent,previous_call], |row| row.get(0))?;
@@ -978,10 +978,17 @@ impl Store {
             } else {
                 None
             };
+            let patch_request = if tool.name == "worker_patch_check" {
+                crate::patch_check::validate_args(&tool.arguments).ok()
+            } else {
+                None
+            };
             let capability = if schedule.is_some() {
                 Some(crate::schedule::CAPABILITY)
             } else if worker_args.is_some() {
                 Some("claux.worker")
+            } else if patch_request.is_some() {
+                Some(crate::patch_check::TOOL)
             } else {
                 canonical
             };
@@ -993,6 +1000,7 @@ impl Store {
             if granted
                 && (schedule.is_some()
                     || worker_args.is_some()
+                    || patch_request.is_some()
                     || canonical.is_some_and(|name| {
                         crate::workspace::validate_tool_request(name, &tool.arguments).is_ok()
                     }))
@@ -1001,6 +1009,8 @@ impl Store {
                     crate::schedule::schedule(&tx, agent, &tool.name, &tool.arguments, request)?
                 } else if let Some(args) = worker_args {
                     propose_action(&tx, agent, "claux.worker", args)?.0
+                } else if patch_request.is_some() {
+                    propose_action(&tx, agent, crate::patch_check::TOOL, tool.arguments.clone())?.0
                 } else {
                     propose_action(
                         &tx,
@@ -1341,6 +1351,70 @@ impl Store {
         Ok(!existing)
     }
 
+    /// Check only the structure of one journaled worker proposal. Never executes it.
+    pub fn check_worker_patch(&mut self, agent: &str, action: &str, target: &str) -> Result<Value> {
+        self.check_worker_patch_kind(
+            agent,
+            action,
+            target,
+            crate::patch_check::CheckKind::NewFile,
+        )
+    }
+
+    pub fn check_worker_patch_kind(
+        &mut self,
+        agent: &str,
+        action: &str,
+        target: &str,
+        kind: crate::patch_check::CheckKind,
+    ) -> Result<Value> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let evidence = check_worker_patch_tx(&tx, agent, action, target, kind)?;
+        tx.commit()?;
+        Ok(evidence)
+    }
+
+    /// Execute a separately approved check and return its narrowly scoped result.
+    pub fn execute_worker_patch_check(&mut self, agent: &str, action: &str) -> Result<Value> {
+        let (tool, args): (String, String) = self
+            .conn
+            .query_row(
+                "SELECT tool,args FROM actions WHERE agent_id=?1 AND id=?2",
+                params![agent, action],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .context("check action not found")?;
+        ensure!(
+            tool == crate::patch_check::TOOL,
+            "action is not a patch check"
+        );
+        let input = crate::patch_check::validate_args(&serde_json::from_str(&args)?)?;
+        self.claim_action(agent, action)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match check_worker_patch_tx(&tx, agent, &input.action_id, &input.target, input.kind) {
+            Ok(evidence) => {
+                finish_action_tx(
+                    &tx,
+                    agent,
+                    action,
+                    evidence["status"] == "passed",
+                    &serde_json::to_string(&evidence)?,
+                )?;
+                tx.commit()?;
+                Ok(evidence)
+            }
+            Err(error) => {
+                tx.rollback()?;
+                self.finish_action(agent, action, false, "patch check could not be completed")?;
+                Err(error)
+            }
+        }
+    }
+
     /// Operator-owned capability grants invalidate all previous approvals.
     pub fn grant(&mut self, agent: &str, tool: &str) -> Result<()> {
         ensure!(!tool.is_empty() && tool.len() <= 128, "invalid tool name");
@@ -1427,19 +1501,10 @@ impl Store {
         success: bool,
         outcome: &str,
     ) -> Result<()> {
-        ensure!(outcome.len() <= 65536, "tool outcome too large");
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let count = tx.execute("UPDATE actions SET status=?3,outcome=?4 WHERE id=?1 AND agent_id=?2 AND status='started'",params![action,agent,if success {"succeeded"} else {"failed_known"},outcome])?;
-        ensure!(count == 1, "action is not in progress");
-        tx.execute("UPDATE agents SET state='ready' WHERE id=?1", [agent])?;
-        event(
-            &tx,
-            agent,
-            "action_finished",
-            json!({"action_id":action,"success":success}),
-        )?;
+        finish_action_tx(&tx, agent, action, success, outcome)?;
         tx.commit()?;
         Ok(())
     }
@@ -1694,6 +1759,91 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn check_worker_patch_tx(
+    tx: &rusqlite::Transaction<'_>,
+    agent: &str,
+    action: &str,
+    target: &str,
+    kind: crate::patch_check::CheckKind,
+) -> Result<Value> {
+    crate::patch_check::validate_target(target)?;
+    let (tool, state, outcome, action_hash): (String, String, Option<String>, String) = tx
+        .query_row(
+            "SELECT tool,status,outcome,action_hash FROM actions WHERE agent_id=?1 AND id=?2",
+            params![agent, action],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .context("worker action not found")?;
+    ensure!(
+        tool == "claux.worker" && state == "succeeded",
+        "worker action did not succeed"
+    );
+    let result: Value =
+        serde_json::from_str(outcome.as_deref().context("worker outcome missing")?)?;
+    ensure!(
+        result["verified"] == false && result["exit_code"] == 0,
+        "worker outcome is not an unverified success"
+    );
+    let output: Value =
+        serde_json::from_str(result["output"].as_str().context("worker output missing")?)?;
+    let proposal = output["result"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .context("worker proposal missing")?;
+    let proposal_hash = format!("{:x}", Sha256::digest(proposal.as_bytes()));
+    let checked = match kind {
+        crate::patch_check::CheckKind::NewFile => crate::patch_check::inspect(proposal, target),
+        crate::patch_check::CheckKind::Edit => crate::patch_check::inspect_edit(proposal, target),
+    };
+    let (status, reason, added_lines) = match checked {
+        Ok(count) => (
+            "passed",
+            match kind {
+                crate::patch_check::CheckKind::NewFile => "single_new_file_patch",
+                crate::patch_check::CheckKind::Edit => "single_file_edit_patch",
+            },
+            Some(count),
+        ),
+        Err(reason) => ("failed", reason, None),
+    };
+    let evidence = json!({"action_id":action, "action_hash":action_hash, "source":"runtime",
+            "check":kind.id(), "target":target, "proposal_sha256":proposal_hash,
+            "status":status, "reason":reason, "added_lines":added_lines, "code_executed":false});
+    let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE agent_id=?1 AND kind='worker_patch_checked' AND json_extract(data,'$.action_id')=?2 AND json_extract(data,'$.target')=?3 AND json_extract(data,'$.check')=?4)", params![agent,action,target,kind.id()], |r| r.get(0))?;
+    if !existing {
+        event(tx, agent, "worker_patch_checked", evidence.clone())?;
+    }
+    Ok(evidence)
+}
+
+fn finish_action_tx(
+    tx: &rusqlite::Transaction<'_>,
+    agent: &str,
+    action: &str,
+    success: bool,
+    outcome: &str,
+) -> Result<()> {
+    ensure!(outcome.len() <= 65536, "tool outcome too large");
+    let count = tx.execute(
+        "UPDATE actions SET status=?3,outcome=?4 WHERE id=?1 AND agent_id=?2 AND status='started'",
+        params![
+            action,
+            agent,
+            if success { "succeeded" } else { "failed_known" },
+            outcome
+        ],
+    )?;
+    ensure!(count == 1, "action is not in progress");
+    tx.execute("UPDATE agents SET state='ready' WHERE id=?1", [agent])?;
+    event(
+        tx,
+        agent,
+        "action_finished",
+        json!({"action_id":action,"success":success}),
+    )?;
+    Ok(())
 }
 
 fn update_reconciliation_state(tx: &rusqlite::Transaction<'_>, agent: &str) -> Result<()> {
