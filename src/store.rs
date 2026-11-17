@@ -1368,10 +1368,44 @@ impl Store {
         target: &str,
         kind: crate::patch_check::CheckKind,
     ) -> Result<Value> {
+        self.check_worker_patch_snapshot(agent, action, target, kind, None)
+    }
+
+    pub fn check_worker_patch_snapshot(
+        &mut self,
+        agent: &str,
+        action: &str,
+        target: &str,
+        kind: crate::patch_check::CheckKind,
+        base_action_id: Option<&str>,
+    ) -> Result<Value> {
+        self.check_worker_patch_with_fresh_read(agent, action, target, kind, base_action_id, None)
+    }
+
+    pub fn check_worker_patch_with_fresh_read(
+        &mut self,
+        agent: &str,
+        action: &str,
+        target: &str,
+        kind: crate::patch_check::CheckKind,
+        base_action_id: Option<&str>,
+        fresh_read_action_id: Option<&str>,
+    ) -> Result<Value> {
+        crate::patch_check::validate_args(
+            &json!({"action_id":action,"target":target,"kind":kind,"base_action_id":base_action_id,"fresh_read_action_id":fresh_read_action_id}),
+        )?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let evidence = check_worker_patch_tx(&tx, agent, action, target, kind)?;
+        let evidence = check_worker_patch_tx(
+            &tx,
+            agent,
+            action,
+            target,
+            kind,
+            base_action_id,
+            fresh_read_action_id,
+        )?;
         tx.commit()?;
         Ok(evidence)
     }
@@ -1395,7 +1429,15 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match check_worker_patch_tx(&tx, agent, &input.action_id, &input.target, input.kind) {
+        match check_worker_patch_tx(
+            &tx,
+            agent,
+            &input.action_id,
+            &input.target,
+            input.kind,
+            input.base_action_id.as_deref(),
+            input.fresh_read_action_id.as_deref(),
+        ) {
             Ok(evidence) => {
                 finish_action_tx(
                     &tx,
@@ -1767,8 +1809,12 @@ fn check_worker_patch_tx(
     action: &str,
     target: &str,
     kind: crate::patch_check::CheckKind,
+    base_action_id: Option<&str>,
+    fresh_read_action_id: Option<&str>,
 ) -> Result<Value> {
-    crate::patch_check::validate_target(target)?;
+    crate::patch_check::validate_args(
+        &json!({"action_id":action,"target":target,"kind":kind,"base_action_id":base_action_id,"fresh_read_action_id":fresh_read_action_id}),
+    )?;
     let (tool, state, outcome, action_hash): (String, String, Option<String>, String) = tx
         .query_row(
             "SELECT tool,status,outcome,action_hash FROM actions WHERE agent_id=?1 AND id=?2",
@@ -1793,9 +1839,109 @@ fn check_worker_patch_tx(
         .filter(|v| !v.is_empty())
         .context("worker proposal missing")?;
     let proposal_hash = format!("{:x}", Sha256::digest(proposal.as_bytes()));
+    let mut base_hash = None;
+    let mut result_hash = None;
+    let mut fresh_hash = None;
     let checked = match kind {
         crate::patch_check::CheckKind::NewFile => crate::patch_check::inspect(proposal, target),
         crate::patch_check::CheckKind::Edit => crate::patch_check::inspect_edit(proposal, target),
+        crate::patch_check::CheckKind::EditAgainstRead
+        | crate::patch_check::CheckKind::EditAgainstFreshRead => {
+            let read_id = base_action_id.context("base read action is required")?;
+            let (read_tool, read_status, read_outcome): (String, String, Option<String>) = tx
+                .query_row(
+                    "SELECT tool,status,outcome FROM actions WHERE agent_id=?1 AND id=?2",
+                    params![agent, read_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .context("base read action not found")?;
+            ensure!(
+                read_tool == crate::workspace::READ_TOOL && read_status == "succeeded",
+                "base action is not a successful workspace read"
+            );
+            let read: Value = serde_json::from_str(
+                read_outcome
+                    .as_deref()
+                    .context("base read outcome missing")?,
+            )?;
+            ensure!(
+                read["path"].as_str() == Some(target),
+                "base read target mismatch"
+            );
+            let base = read["content"]
+                .as_str()
+                .context("base read content missing")?;
+            ensure!(
+                base.len() <= crate::workspace::MAX_READ_BYTES
+                    && read["bytes"].as_u64() == Some(base.len() as u64),
+                "invalid base read content"
+            );
+            base_hash = Some(format!("{:x}", Sha256::digest(base.as_bytes())));
+            let mut unchanged = true;
+            if kind == crate::patch_check::CheckKind::EditAgainstFreshRead {
+                let fresh_id = fresh_read_action_id.context("fresh read action is required")?;
+                let (fresh_tool, fresh_status, fresh_outcome, fresh_order): (
+                    String,
+                    String,
+                    Option<String>,
+                    i64,
+                ) = tx
+                    .query_row(
+                        "SELECT tool,status,outcome,rowid FROM actions WHERE agent_id=?1 AND id=?2",
+                        params![agent, fresh_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .context("fresh read action not found")?;
+                ensure!(
+                    fresh_tool == crate::workspace::READ_TOOL && fresh_status == "succeeded",
+                    "fresh action is not a successful workspace read"
+                );
+                let base_order: i64 = tx.query_row(
+                    "SELECT rowid FROM actions WHERE agent_id=?1 AND id=?2",
+                    params![agent, read_id],
+                    |r| r.get(0),
+                )?;
+                let worker_order: i64 = tx.query_row(
+                    "SELECT rowid FROM actions WHERE agent_id=?1 AND id=?2",
+                    params![agent, action],
+                    |r| r.get(0),
+                )?;
+                ensure!(
+                    fresh_order > base_order && fresh_order > worker_order,
+                    "fresh read must follow the base read and worker action"
+                );
+                let fresh: Value = serde_json::from_str(
+                    fresh_outcome
+                        .as_deref()
+                        .context("fresh read outcome missing")?,
+                )?;
+                ensure!(
+                    fresh["path"].as_str() == Some(target),
+                    "fresh read target mismatch"
+                );
+                let content = fresh["content"]
+                    .as_str()
+                    .context("fresh read content missing")?;
+                ensure!(
+                    content.len() <= crate::workspace::MAX_READ_BYTES
+                        && fresh["bytes"].as_u64() == Some(content.len() as u64),
+                    "invalid fresh read content"
+                );
+                fresh_hash = Some(format!("{:x}", Sha256::digest(content.as_bytes())));
+                unchanged = content == base;
+            }
+            if !unchanged {
+                Err("snapshot_changed")
+            } else {
+                match crate::patch_check::apply_to_snapshot(proposal, target, base) {
+                    Ok(result) => {
+                        result_hash = Some(format!("{:x}", Sha256::digest(result.as_bytes())));
+                        crate::patch_check::inspect_edit(proposal, target)
+                    }
+                    Err(reason) => Err(reason),
+                }
+            }
+        }
     };
     let (status, reason, added_lines) = match checked {
         Ok(count) => (
@@ -1803,6 +1949,10 @@ fn check_worker_patch_tx(
             match kind {
                 crate::patch_check::CheckKind::NewFile => "single_new_file_patch",
                 crate::patch_check::CheckKind::Edit => "single_file_edit_patch",
+                crate::patch_check::CheckKind::EditAgainstRead => "edit_matches_recorded_snapshot",
+                crate::patch_check::CheckKind::EditAgainstFreshRead => {
+                    "edit_matches_unchanged_reads"
+                }
             },
             Some(count),
         ),
@@ -1810,8 +1960,10 @@ fn check_worker_patch_tx(
     };
     let evidence = json!({"action_id":action, "action_hash":action_hash, "source":"runtime",
             "check":kind.id(), "target":target, "proposal_sha256":proposal_hash,
+            "base_action_id":base_action_id, "base_sha256":base_hash, "fresh_read_action_id":fresh_read_action_id,
+            "fresh_read_sha256":fresh_hash, "result_sha256":result_hash,
             "status":status, "reason":reason, "added_lines":added_lines, "code_executed":false});
-    let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE agent_id=?1 AND kind='worker_patch_checked' AND json_extract(data,'$.action_id')=?2 AND json_extract(data,'$.target')=?3 AND json_extract(data,'$.check')=?4)", params![agent,action,target,kind.id()], |r| r.get(0))?;
+    let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE agent_id=?1 AND kind='worker_patch_checked' AND json_extract(data,'$.action_id')=?2 AND json_extract(data,'$.target')=?3 AND json_extract(data,'$.check')=?4 AND json_extract(data,'$.base_action_id') IS ?5 AND json_extract(data,'$.fresh_read_action_id') IS ?6)", params![agent,action,target,kind.id(),base_action_id,fresh_read_action_id], |r| r.get(0))?;
     if !existing {
         event(tx, agent, "worker_patch_checked", evidence.clone())?;
     }

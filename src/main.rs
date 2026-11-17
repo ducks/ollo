@@ -104,8 +104,14 @@ enum Command {
         action: String,
         #[arg(long)]
         target: String,
-        #[arg(long, default_value = "new_file", value_parser = ["new_file", "edit"])]
+        #[arg(long, default_value = "new_file", value_parser = ["new_file", "edit", "edit_against_read", "edit_against_fresh_read"])]
         kind: String,
+        /// Action ID of the approved read to use as the snapshot.
+        #[arg(long)]
+        base_action_id: Option<String>,
+        /// Action ID of a later approved read of the target.
+        #[arg(long)]
+        fresh_read_action_id: Option<String>,
     },
     /// List the local proof-of-concept capability providers.
     CapabilityList,
@@ -579,9 +585,9 @@ async fn main() -> Result<()> {
             let recorded = store.record_worker_evidence(&agent, &action, &bytes)?;
             json!({"recorded":recorded,"source":"operator_submitted","action_id":action})
         }
-        Command::WorkerPatchCheck { agent, action, target, kind } => {
-            let kind = if kind == "edit" { ollo::patch_check::CheckKind::Edit } else { ollo::patch_check::CheckKind::NewFile };
-            let check = store.check_worker_patch_kind(&agent, &action, &target, kind)?;
+        Command::WorkerPatchCheck { agent, action, target, kind, base_action_id, fresh_read_action_id } => {
+            let kind = match kind.as_str() { "edit" => ollo::patch_check::CheckKind::Edit, "edit_against_read" => ollo::patch_check::CheckKind::EditAgainstRead, "edit_against_fresh_read" => ollo::patch_check::CheckKind::EditAgainstFreshRead, _ => ollo::patch_check::CheckKind::NewFile };
+            let check = store.check_worker_patch_with_fresh_read(&agent, &action, &target, kind, base_action_id.as_deref(), fresh_read_action_id.as_deref())?;
             patch_check_failed = check["status"] != "passed";
             check
         },
