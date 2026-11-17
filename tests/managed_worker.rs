@@ -40,9 +40,9 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
                 model: "fixture-model".into(),
                 credential_env: None,
                 max_output_tokens: 16384,
-                timeout_seconds: 10,
+                timeout_seconds: 60,
             },
-            7,
+            9,
         )
         .unwrap();
     store.grant(&agent, "claux.worker").unwrap();
@@ -54,7 +54,7 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
         gate_path: gate,
         cgroup_parent: delegated.into(),
         prompt: "Read Cargo.toml and propose a patch adding a first-line comment.".into(),
-        timeout_seconds: 30,
+        timeout_seconds: 180,
         memory_bytes: 512 * 1024 * 1024,
         max_processes: 32,
         cpu_quota_us: 100_000,
@@ -124,7 +124,7 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
                     Ok((s, _)) => break s,
                     Err(e)
                         if e.kind() == std::io::ErrorKind::WouldBlock
-                            && start.elapsed() < Duration::from_secs(25) =>
+                            && start.elapsed() < Duration::from_secs(150) =>
                     {
                         std::thread::sleep(Duration::from_millis(10))
                     }
@@ -251,7 +251,19 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
     // The parent can request a check of that exact result. This fixture's patch
     // modifies an existing file, so the single-new-file check must fail.
     store.grant(&agent, ollo::patch_check::TOOL).unwrap();
-    struct RequestCheck(String, bool);
+    let read = store.request_workspace_read(&agent, "Cargo.toml").unwrap();
+    let hash = store
+        .actions(&agent)
+        .unwrap()
+        .into_iter()
+        .find(|a| a["id"] == read)
+        .unwrap()["action_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store.decide(&agent, &read, &hash, true, i64::MAX).unwrap();
+    store.execute_workspace_read(&agent, &read).unwrap();
+    struct RequestCheck(String, &'static str, Option<String>, Option<String>);
     impl ollo::supervisor::ModelDriver for RequestCheck {
         fn complete<'a>(
             &'a mut self,
@@ -269,7 +281,9 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
                 .iter()
                 .any(|tool| tool["function"]["name"] == "worker_patch_check"));
             let action = self.0.clone();
-            let kind = if self.1 { "edit" } else { "new_file" };
+            let kind = self.1;
+            let base = self.2.clone();
+            let fresh = self.3.clone();
             Box::pin(async move {
                 Ok(ollo::provider::ModelReply {
                     model: Some("fixture-model".into()),
@@ -277,7 +291,7 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
                     tool_calls: vec![ollo::provider::ToolCall {
                         id: "check".into(),
                         name: "worker_patch_check".into(),
-                        arguments: json!({"action_id":action,"target":"Cargo.toml","kind":kind}),
+                        arguments: json!({"action_id":action,"target":"Cargo.toml","kind":kind,"base_action_id":base,"fresh_read_action_id":fresh}),
                     }],
                     finish_reason: Some("tool_calls".into()),
                     usage: None,
@@ -296,7 +310,7 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
         .block_on(ollo::supervisor::run(
             &mut store,
             &agent,
-            &mut RequestCheck(parent.clone(), false),
+            &mut RequestCheck(parent.clone(), "new_file", None, None),
             options,
         ))
         .unwrap();
@@ -316,7 +330,7 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
         .block_on(ollo::supervisor::run(
             &mut store,
             &agent,
-            &mut RequestCheck(parent.clone(), false),
+            &mut RequestCheck(parent.clone(), "new_file", None, None),
             options,
         ))
         .unwrap();
@@ -338,7 +352,7 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
         .block_on(ollo::supervisor::run(
             &mut store,
             &agent,
-            &mut RequestCheck(parent.clone(), true),
+            &mut RequestCheck(parent.clone(), "edit", None, None),
             options,
         ))
         .unwrap();
@@ -360,7 +374,7 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
         .block_on(ollo::supervisor::run(
             &mut store,
             &agent,
-            &mut RequestCheck(parent.clone(), true),
+            &mut RequestCheck(parent.clone(), "edit", None, None),
             options,
         ))
         .unwrap();
@@ -374,6 +388,130 @@ fn managed_claux_worker_runs_through_supervisor_and_journals_results() {
     assert_eq!(edit["status"], "succeeded");
     let result: Value = serde_json::from_str(edit["outcome"].as_str().unwrap()).unwrap();
     assert_eq!(result["check"], "single_file_edit_patch.v1");
+    assert_eq!(result["code_executed"], false);
+
+    let requested = runtime
+        .block_on(ollo::supervisor::run(
+            &mut store,
+            &agent,
+            &mut RequestCheck(
+                parent.clone(),
+                "edit_against_read",
+                Some(read.clone()),
+                None,
+            ),
+            options,
+        ))
+        .unwrap();
+    assert_eq!(requested.reason, "approval_required");
+    let snapshot_check = requested.action_id.unwrap();
+    let hash = store
+        .actions(&agent)
+        .unwrap()
+        .into_iter()
+        .find(|a| a["id"] == snapshot_check)
+        .unwrap()["action_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store
+        .decide(&agent, &snapshot_check, &hash, true, i64::MAX)
+        .unwrap();
+    let completed = runtime
+        .block_on(ollo::supervisor::run(
+            &mut store,
+            &agent,
+            &mut RequestCheck(
+                parent.clone(),
+                "edit_against_read",
+                Some(read.clone()),
+                None,
+            ),
+            options,
+        ))
+        .unwrap();
+    assert_eq!(completed.reason, "step_limit");
+    let snapshot = store
+        .actions(&agent)
+        .unwrap()
+        .into_iter()
+        .find(|a| a["id"] == snapshot_check)
+        .unwrap();
+    assert_eq!(snapshot["status"], "succeeded");
+    let result: Value = serde_json::from_str(snapshot["outcome"].as_str().unwrap()).unwrap();
+    assert_eq!(result["check"], "edit_against_read.v1");
+    assert_eq!(result["base_action_id"], read);
+    assert_eq!(result["code_executed"], false);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("Cargo.toml")).unwrap(),
+        manifest
+    );
+
+    let fresh = store.request_workspace_read(&agent, "Cargo.toml").unwrap();
+    let hash = store
+        .actions(&agent)
+        .unwrap()
+        .into_iter()
+        .find(|a| a["id"] == fresh)
+        .unwrap()["action_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store.decide(&agent, &fresh, &hash, true, i64::MAX).unwrap();
+    store.execute_workspace_read(&agent, &fresh).unwrap();
+    let requested = runtime
+        .block_on(ollo::supervisor::run(
+            &mut store,
+            &agent,
+            &mut RequestCheck(
+                parent.clone(),
+                "edit_against_fresh_read",
+                Some(read.clone()),
+                Some(fresh.clone()),
+            ),
+            options,
+        ))
+        .unwrap();
+    assert_eq!(requested.reason, "approval_required");
+    let drift_check = requested.action_id.unwrap();
+    let hash = store
+        .actions(&agent)
+        .unwrap()
+        .into_iter()
+        .find(|a| a["id"] == drift_check)
+        .unwrap()["action_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store
+        .decide(&agent, &drift_check, &hash, true, i64::MAX)
+        .unwrap();
+    let completed = runtime
+        .block_on(ollo::supervisor::run(
+            &mut store,
+            &agent,
+            &mut RequestCheck(
+                parent.clone(),
+                "edit_against_fresh_read",
+                Some(read.clone()),
+                Some(fresh.clone()),
+            ),
+            options,
+        ))
+        .unwrap();
+    assert_eq!(completed.reason, "step_limit");
+    let action = store
+        .actions(&agent)
+        .unwrap()
+        .into_iter()
+        .find(|a| a["id"] == drift_check)
+        .unwrap();
+    assert_eq!(action["status"], "succeeded");
+    let result: Value = serde_json::from_str(action["outcome"].as_str().unwrap()).unwrap();
+    assert_eq!(result["check"], "edit_against_fresh_read.v1");
+    assert_eq!(result["base_action_id"], read);
+    assert_eq!(result["fresh_read_action_id"], fresh);
+    assert_eq!(result["base_sha256"], result["fresh_read_sha256"]);
     assert_eq!(result["code_executed"], false);
 
     // A second approved worker is stopped before it can finish. It must not

@@ -10,6 +10,8 @@ pub enum CheckKind {
     #[default]
     NewFile,
     Edit,
+    EditAgainstRead,
+    EditAgainstFreshRead,
 }
 
 impl CheckKind {
@@ -17,6 +19,8 @@ impl CheckKind {
         match self {
             Self::NewFile => "single_new_file_patch.v1",
             Self::Edit => "single_file_edit_patch.v1",
+            Self::EditAgainstRead => "edit_against_read.v1",
+            Self::EditAgainstFreshRead => "edit_against_fresh_read.v1",
         }
     }
 }
@@ -28,12 +32,32 @@ pub struct CheckArgs {
     pub target: String,
     #[serde(default)]
     pub kind: CheckKind,
+    #[serde(default)]
+    pub base_action_id: Option<String>,
+    #[serde(default)]
+    pub fresh_read_action_id: Option<String>,
 }
 
 pub fn validate_args(args: &serde_json::Value) -> Result<CheckArgs> {
     let input: CheckArgs = serde_json::from_value(args.clone())?;
     uuid::Uuid::parse_str(&input.action_id)?;
     validate_target(&input.target)?;
+    match (
+        input.kind,
+        input.base_action_id.as_deref(),
+        input.fresh_read_action_id.as_deref(),
+    ) {
+        (CheckKind::EditAgainstRead, Some(base), None) => {
+            uuid::Uuid::parse_str(base)?;
+        }
+        (CheckKind::EditAgainstFreshRead, Some(base), Some(fresh)) => {
+            uuid::Uuid::parse_str(base)?;
+            uuid::Uuid::parse_str(fresh)?;
+            ensure!(base != fresh, "base and fresh read must differ");
+        }
+        (CheckKind::NewFile | CheckKind::Edit, None, None) => {}
+        _ => anyhow::bail!("invalid read action arguments for check kind"),
+    }
     Ok(input)
 }
 
@@ -220,4 +244,102 @@ pub fn inspect_edit(proposal: &str, target: &str) -> std::result::Result<usize, 
         return Err("no_changes");
     }
     Ok(additions)
+}
+
+/// Apply a validated edit only in memory to the recorded UTF-8 snapshot.
+/// This deliberately supports LF-terminated files only; it never writes the result.
+pub fn apply_to_snapshot(
+    proposal: &str,
+    target: &str,
+    base: &str,
+) -> std::result::Result<String, &'static str> {
+    inspect_edit(proposal, target)?;
+    if base.len() > 8192
+        || base.contains(['\0', '\r'])
+        || (!base.is_empty() && !base.ends_with('\n'))
+    {
+        return Err("unsupported_snapshot");
+    }
+    let mut text = proposal.trim_end_matches('\n');
+    if let Some(body) = text.strip_prefix("```diff\n") {
+        text = body.strip_suffix("\n```").ok_or("invalid_envelope")?;
+    }
+    let mut lines = text.split('\n').peekable();
+    let header = format!("diff --git a/{target} b/{target}");
+    if lines.peek() == Some(&header.as_str()) {
+        lines.next();
+    }
+    if lines.peek().is_some_and(|line| line.starts_with("index ")) {
+        lines.next();
+    }
+    lines.next();
+    lines.next(); // exact file headers were checked by inspect_edit
+    fn range(value: &str, prefix: char) -> Option<(usize, usize)> {
+        let value = value.strip_prefix(prefix)?;
+        match value.split_once(',') {
+            Some((a, b)) => Some((a.parse().ok()?, b.parse().ok()?)),
+            None => Some((value.parse().ok()?, 1)),
+        }
+    }
+    let original: Vec<&str> = base.split_terminator('\n').collect();
+    let mut result: Vec<&str> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(header) = lines.next() {
+        let inner = header
+            .strip_prefix("@@ ")
+            .and_then(|v| v.split_once(" @@").map(|(h, _)| h))
+            .ok_or("invalid_hunk")?;
+        let mut fields = inner.split(' ');
+        let (old_start, old_count) =
+            range(fields.next().ok_or("invalid_hunk")?, '-').ok_or("invalid_hunk")?;
+        let (new_start, new_count) =
+            range(fields.next().ok_or("invalid_hunk")?, '+').ok_or("invalid_hunk")?;
+        let old_index = if old_count == 0 {
+            old_start
+        } else {
+            old_start.checked_sub(1).ok_or("invalid_hunk")?
+        };
+        if old_index < cursor || old_index > original.len() {
+            return Err("snapshot_range_mismatch");
+        }
+        result.extend_from_slice(&original[cursor..old_index]);
+        cursor = old_index;
+        let new_index = if new_count == 0 {
+            new_start
+        } else {
+            new_start.checked_sub(1).ok_or("invalid_hunk")?
+        };
+        if new_index != result.len() {
+            return Err("snapshot_range_mismatch");
+        }
+        let (mut old_seen, mut new_seen) = (0usize, 0usize);
+        while old_seen < old_count || new_seen < new_count {
+            let line = lines.next().ok_or("line_count_mismatch")?;
+            let content = line.get(1..).ok_or("invalid_hunk_contents")?;
+            match line.as_bytes().first() {
+                Some(b' ') | Some(b'-') => {
+                    if original.get(cursor).copied() != Some(content) {
+                        return Err("snapshot_context_mismatch");
+                    }
+                    cursor += 1;
+                    old_seen += 1;
+                    if line.starts_with(' ') {
+                        result.push(content);
+                        new_seen += 1;
+                    }
+                }
+                Some(b'+') => {
+                    result.push(content);
+                    new_seen += 1;
+                }
+                _ => return Err("invalid_hunk_contents"),
+            }
+        }
+    }
+    result.extend_from_slice(&original[cursor..]);
+    if result.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(result.join("\n") + "\n")
+    }
 }
