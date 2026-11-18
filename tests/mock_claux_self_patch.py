@@ -66,6 +66,10 @@ def main():
         import hashlib
         assert hashlib.sha256((saved / 'candidate.patch').read_bytes()).hexdigest() == report['patch_sha256']
         assert hashlib.sha256((saved / 'verifier-report.json').read_bytes()).hexdigest() == report['operator_evidence']['report_sha256']
+        assert hashlib.sha256((saved / 'review.json').read_bytes()).hexdigest() == report['review_sha256']
+        review = json.loads((saved / 'review.json').read_text())
+        assert review['worker_action_id'] == report['verified_action_id'] and not review['worker_verified']
+        assert review['proposal']['untrusted'] and review['checks']
         evidence = json.loads((saved / 'verifier-report.json').read_text())
         assert evidence['action_id'] == report['verified_action_id'] and evidence['status'] == 'passed'
         assert evidence['patch_sha256'] == report['patch_sha256']
@@ -77,6 +81,8 @@ def main():
         assert len(report['claux_sha256']) == len(report['gate_sha256']) == 64
         assert len(report['manifest_sha256']) == len(report['provider_test_sha256']) == 64
         if scenario in ('rust-test', 'designed-test'):
+            assert any(item['kind'] == 'worker_patch_checked' and item['data']['source'] == 'runtime' for item in review['checks'])
+            assert any(item['kind'] == 'worker_evidence_submitted' and item['data']['source'] == 'operator_submitted' for item in review['checks'])
             assert report['runtime_patch_check']['status'] == 'passed'
             assert report['runtime_patch_check']['action_id'] == report['verified_action_id']
             assert not report['runtime_patch_check']['code_executed']

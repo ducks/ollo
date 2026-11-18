@@ -175,6 +175,15 @@ def main():
         if len(records) != 1 or records[0]['action_id'] != action or records[0]['report_sha256'] != evidence_digest:
             raise RuntimeError('worker evidence journal entry does not match report')
         report['operator_evidence'] = {'source':'operator_submitted', 'report_sha256':evidence_digest}
+        review = cli('observe', 'worker-review', agent, action)
+        if (review['worker_verified'] is not False or review['worker_action_id'] != action
+                or review['proposal']['content'] != proposal
+                or review['proposal']['sha256'] != evidence['proposal_sha256']
+                or not any(item['kind'] == 'worker_evidence_submitted' and item['data']['report_sha256'] == evidence_digest
+                           for item in review['checks'])):
+            raise RuntimeError('review package does not match journaled worker evidence')
+        review_bytes = (json.dumps(review, sort_keys=True) + '\n').encode()
+        report['review_sha256'] = hashlib.sha256(review_bytes).hexdigest()
         artifact_dir = os.environ.get('OLLO_EVAL_ARTIFACT_DIR')
         if artifact_dir:
             # Create a new private directory; never overwrite or follow an existing path.
@@ -182,6 +191,7 @@ def main():
             destination.mkdir(mode=0o700)
             (destination / 'candidate.patch').write_bytes(patch.read_bytes())
             (destination / 'verifier-report.json').write_bytes(evidence_bytes)
+            (destination / 'review.json').write_bytes(review_bytes)
             (destination / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
         print(json.dumps(report))
 

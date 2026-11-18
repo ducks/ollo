@@ -88,3 +88,9 @@ This checks applicability to the **recorded read**, not to the current workspace
 For drift detection, `kind: "edit_against_fresh_read"` additionally requires `fresh_read_action_id`: a second successful approved read of the same target by the same agent, recorded after both the base read and worker action. The check fails with `snapshot_changed` if the bytes differ; otherwise it checks the patch against the base read in memory and records both read IDs and digests. The check action itself still needs approval. The CLI form adds `--kind edit_against_fresh_read --base-action-id BASE --fresh-read-action-id LATER`.
 
 “Fresh” means later in Ollo's action journal. The check does not re-read the filesystem itself, prevent changes after that read, or detect a file changing and changing back. It therefore does not make a subsequent write safe by itself, and it does not execute or test the proposed code.
+
+## Worker review package
+
+`ollo --db state.db observe worker-review AGENT ACTION` returns a bounded JSON review package from a single database snapshot, including the exact untrusted worker proposal, its digest, and up to 32 historical structural-check and operator-submitted evidence records for that worker action. `checks_truncated` is true when additional records exist. It is read-only and can be used while the supervisor owns the database. The proposal may contain private information; save or share the output deliberately.
+
+The package does not apply the patch or re-check the current workspace, and it does not promote any result to verified. Operator-submitted reports remain assertions; their full contents must be retained separately. A successful structural or snapshot check says only what that check examined. The optional self-patch evaluation artifact directory includes this package as `review.json`.
