@@ -133,3 +133,97 @@ fn failed_and_inconclusive_reports_stay_distinct_from_success() {
     assert_eq!(entries[0]["data"]["status"], "failed");
     assert_eq!(entries[1]["data"]["status"], "inconclusive");
 }
+
+#[test]
+fn review_exposes_proposal_and_scoped_evidence_without_promoting_it() {
+    use ollo::store::ApprovalClient;
+    let (root, mut store, agent, action) = setup();
+    let check = store
+        .check_worker_patch(&agent, &action, "tests/example.rs")
+        .unwrap();
+    assert_eq!(check["status"], "failed");
+    let report_bytes = serde_json::to_vec(&report(&action)).unwrap();
+    store
+        .record_worker_evidence(&agent, &action, &report_bytes)
+        .unwrap();
+    let client = ApprovalClient::open(&root.path().join("db")).unwrap();
+    let review = client.worker_review(&agent, &action).unwrap();
+    assert_eq!(
+        review["proposal"]["content"],
+        "proposal containing private data"
+    );
+    assert_eq!(review["proposal"]["untrusted"], true);
+    assert_eq!(review["worker_verified"], false);
+    assert_eq!(review["review_required"], true);
+    assert_eq!(review["checks"].as_array().unwrap().len(), 2);
+    assert_eq!(review["checks"][0]["data"]["status"], "failed");
+    assert_eq!(review["checks"][1]["data"]["source"], "operator_submitted");
+    assert!(!review.to_string().contains("not persisted"));
+    let other_dir = root.path().join("review-other");
+    std::fs::create_dir(&other_dir).unwrap();
+    let other = store.create_agent("other", &other_dir).unwrap();
+    assert!(client.worker_review(&other, &action).is_err());
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ollo"))
+        .args([
+            "--db",
+            root.path().join("db").to_str().unwrap(),
+            "observe",
+            "worker-review",
+            &agent,
+            &action,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cli_review: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(cli_review, review);
+    assert_eq!(store.actions(&agent).unwrap()[0]["status"], "succeeded");
+}
+
+#[test]
+fn review_marks_bounded_evidence_as_truncated() {
+    let (_root, mut store, agent, action) = setup();
+    for n in 0..33 {
+        store
+            .check_worker_patch(&agent, &action, &format!("tests/{n}.rs"))
+            .unwrap();
+    }
+    let review = store.worker_review(&agent, &action).unwrap();
+    assert_eq!(review["checks"].as_array().unwrap().len(), 32);
+    assert_eq!(review["checks_truncated"], true);
+}
+
+#[test]
+fn review_rejects_pending_or_non_worker_actions() {
+    let (_root, mut store, agent, _worker) = setup();
+    let pending = store.propose(&agent, "claux.worker", json!({})).unwrap();
+    assert!(store.worker_review(&agent, &pending).is_err());
+    store.abandon(&agent, &pending).unwrap();
+    store.grant(&agent, "other.tool").unwrap();
+    let other = store.propose(&agent, "other.tool", json!({})).unwrap();
+    let hash = store
+        .actions(&agent)
+        .unwrap()
+        .into_iter()
+        .find(|a| a["id"] == other)
+        .unwrap()["action_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store.decide(&agent, &other, &hash, true, i64::MAX).unwrap();
+    store.claim_action(&agent, &other).unwrap();
+    store
+        .finish_action(
+            &agent,
+            &other,
+            true,
+            &json!({"exit_code":0,"verified":false,"output":json!({"result":"fake"}).to_string()})
+                .to_string(),
+        )
+        .unwrap();
+    assert!(store.worker_review(&agent, &other).is_err());
+}

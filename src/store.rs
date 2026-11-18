@@ -130,6 +130,9 @@ impl ApprovalClient {
     pub fn actions(&self, agent: &str) -> Result<Vec<Value>> {
         self.inner.actions(agent)
     }
+    pub fn worker_review(&self, agent: &str, action: &str) -> Result<Value> {
+        self.inner.worker_review(agent, action)
+    }
     pub fn decide(
         &mut self,
         agent: &str,
@@ -1248,6 +1251,67 @@ impl Store {
         let mut stmt=self.conn.prepare("SELECT id,tool,args,action_hash,policy_revision,status,outcome FROM actions WHERE agent_id=?1 ORDER BY rowid")?;
         let rows=stmt.query_map([agent],|r| {let args:String=r.get(2)?; Ok(json!({"id":r.get::<_,String>(0)?,"tool":r.get::<_,String>(1)?,"args":serde_json::from_str::<Value>(&args).unwrap_or(Value::Null),"action_hash":r.get::<_,String>(3)?,"policy_revision":r.get::<_,i64>(4)?,"status":r.get::<_,String>(5)?,"outcome":r.get::<_,Option<String>>(6)?}))})?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Read a bounded review package from one SQLite snapshot; never changes the journal.
+    pub fn worker_review(&self, agent: &str, action: &str) -> Result<Value> {
+        let tx = self.conn.unchecked_transaction()?;
+        let (tool, state, outcome, action_hash): (String, String, Option<String>, String) = tx
+            .query_row(
+                "SELECT tool,status,outcome,action_hash FROM actions WHERE agent_id=?1 AND id=?2",
+                params![agent, action],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .context("worker action not found")?;
+        ensure!(
+            tool == "claux.worker" && state == "succeeded",
+            "worker action did not succeed"
+        );
+        let result: Value =
+            serde_json::from_str(outcome.as_deref().context("worker outcome missing")?)?;
+        ensure!(
+            result["verified"] == false && result["exit_code"] == 0,
+            "worker outcome is not an unverified success"
+        );
+        let output: Value =
+            serde_json::from_str(result["output"].as_str().context("worker output missing")?)?;
+        let proposal = output["result"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("worker proposal missing")?;
+        ensure!(
+            proposal.len() <= 8192,
+            "worker proposal exceeds review limit"
+        );
+        let proposal_hash = format!("{:x}", Sha256::digest(proposal.as_bytes()));
+        let mut stmt = tx.prepare("SELECT seq,kind,data FROM events WHERE agent_id=?1 AND kind IN ('worker_patch_checked','worker_evidence_submitted') AND json_extract(data,'$.action_id')=?2 ORDER BY seq LIMIT 33")?;
+        let rows = stmt.query_map(params![agent, action], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut checks = Vec::new();
+        let mut truncated = false;
+        for row in rows {
+            let (seq, kind, data) = row?;
+            if checks.len() == 32 {
+                truncated = true;
+                break;
+            }
+            ensure!(data.len() <= 8192, "review event exceeds limit");
+            let data: Value = serde_json::from_str(&data)?;
+            checks.push(json!({"seq":seq,"kind":kind,"data":data}));
+        }
+        drop(stmt);
+        let review = json!({"schema_version":1,"agent_id":agent,"worker_action_id":action,
+            "action_hash":action_hash,"worker_status":state,"worker_verified":false,
+            "proposal":{"content":proposal,"sha256":proposal_hash,"untrusted":true},
+            "checks":checks,"checks_truncated":truncated,"review_required":true,
+            "scope":"historical records only; no current filesystem or code correctness guarantee"});
+        tx.commit()?;
+        Ok(review)
     }
 
     /// Record an operator-submitted report as an assertion, never as verified execution.

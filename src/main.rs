@@ -370,6 +370,11 @@ enum ObserveCommand {
     Calls {
         agent: String,
     },
+    /// Inspect a worker proposal and its scoped evidence without changing state.
+    WorkerReview {
+        agent: String,
+        action: String,
+    },
     /// Inspect an uncertain workspace write without changing it.
     WorkspaceWrite {
         agent: String,
@@ -405,6 +410,9 @@ async fn main() -> Result<()> {
                 ObserveCommand::Actions { agent } => json!(client.actions(agent)?),
                 ObserveCommand::Logs { agent } => json!(client.events(agent)?),
                 ObserveCommand::Calls { agent } => json!(client.model_calls(agent)?),
+                ObserveCommand::WorkerReview { agent, action } => {
+                    client.worker_review(agent, action)?
+                }
                 ObserveCommand::WorkspaceWrite { agent, action } => {
                     json!(client.inspect_workspace_write(agent, action)?)
                 }
