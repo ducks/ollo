@@ -290,3 +290,23 @@ Choose a new private run directory each time. It retains the database,
 temporary source trees and available evidence even when a run stops. A
 successful run adds a results directory. The default invocation without
 --live still uses the scripted loopback provider and fixture approvals.
+
+### One repair after a rejected live diff
+
+If the first worker succeeded but the snapshot check rejected the diff,
+reuse the same live directory with `--repair BASE_COMMIT` and the original
+Git revision from the approval screen. Start a fresh delegated scope and
+use the same model, endpoint and credential variable. For example, inside
+that scope run the following command.
+
+```sh
+OLLO_TEST_CGROUP="$cg" python3 tests/self_host_demo.py \
+  --live "$PWD/target/interactive-run" --repair "$BASE_COMMIT"
+```
+
+This requires an unchanged pair of trees, a recorded failed check, no later
+actions and an unused call in the original budget. The new worker receives
+the previous diff, rejection reason and an exact append header. Its workspace
+read policy is disabled. It needs a separate approval and has one model call.
+The original proposal and failed check remain available in rejected.json.
+The normal edit and test approval steps still apply.

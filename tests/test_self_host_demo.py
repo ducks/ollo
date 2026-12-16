@@ -3,10 +3,16 @@ import json
 import unittest
 from unittest.mock import patch
 
-from self_host_demo import confirm, endpoint_for
+from self_host_demo import confirm, endpoint_for, repair_prompt
 
 
 class LiveApprovalTests(unittest.TestCase):
+    def test_repair_uses_base_length_and_preserves_rejection(self):
+        prompt = repair_prompt("first\nsecond\n", "bad diff", "line_count_mismatch")
+        self.assertIn("@@ -2,0 +3,5 @@", prompt)
+        self.assertIn("line_count_mismatch", prompt)
+        self.assertTrue(prompt.endswith("bad diff"))
+
     def test_approval_requires_exact_hash(self):
         row = {'action_hash': 'a' * 64, 'args': {'prompt': '\033[2J\nforged prompt'}}
         for reply, approved in [('a' * 64 + '\n', True), ('', False), ('yes\n', False),
