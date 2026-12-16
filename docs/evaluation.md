@@ -254,3 +254,39 @@ manifest.json, review.json and report.json on success. Review these together.
 The report counts model calls, with token usage unavailable for the scripted
 fixture. It does not assess model quality, accept the proposal or modify the
 developer checkout.
+
+## Interactive Claux and OpenRouter run
+
+Use `python3 tests/self_host_demo.py --live NEW_RUN_DIR` inside the same
+delegated scope as the scripted demo. Set OLLO_TEST_CGROUP to the delegated
+parent and keep OLLO_TEST_TOOLCHAIN and OLLO_TEST_CLAUX as above. Configure
+the provider explicitly. For example, with OPENROUTER_API_KEY already
+available to the process, use the following settings.
+
+```sh
+export OLLO_EVAL_ENDPOINT=https://openrouter.ai/api/v1/chat/completions
+export OLLO_EVAL_MODEL=particle-ai/particle-1
+export OLLO_EVAL_CREDENTIAL_ENV=OPENROUTER_API_KEY
+OLLO_TEST_CGROUP="$cg" python3 tests/self_host_demo.py --live "$PWD/target/interactive-run"
+```
+
+The CLI stores the credential variable name. Keep the key out of command
+arguments, reports and Git. Check the endpoint and model before approving
+the first read. A live run allows up to four potentially billable calls,
+one supervisor turn and up to three worker turns. The supervisor receives
+the objective and tool descriptions. The worker can send source text to
+the provider through its supervised bridge. Check that sharing is appropriate.
+
+For each decision, inspect the JSON and type the exact action hash. Any other
+line or end of input denies the action and stops the run. The four decisions
+cover the initial read, the delegated worker and its bounded read access, the
+proposed edit and sandboxed test execution. Inspect the untrusted diff before
+approving the edit and again before authorizing execution. The harness expects
+one appended provider test and the original tests to pass. A failed proposal
+does not trigger an automatic retry. Inspect the retained database with
+`ollo --db NEW_RUN_DIR/state.db actions AGENT` and `calls AGENT`.
+
+Choose a new private run directory each time. It retains the database,
+temporary source trees and available evidence even when a run stops. A
+successful run adds a results directory. The default invocation without
+--live still uses the scripted loopback provider and fixture approvals.

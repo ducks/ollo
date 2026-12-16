@@ -1,4 +1,6 @@
-"""Scripted local delegation, supervised Claux, approved edit and isolated Cargo test."""
+"""Scripted or interactive delegation, supervised Claux, approved edit and isolated Cargo test."""
+import argparse
+from contextlib import contextmanager
 import difflib
 import hashlib
 import http.server
@@ -6,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -74,7 +77,30 @@ def provider(patch, requests):
     return Handler
 
 
-def demo(root):
+@contextmanager
+def endpoint_for(live, patch, requests):
+    if live:
+        yield os.environ['OLLO_EVAL_ENDPOINT']
+        return
+    with http.server.HTTPServer(('127.0.0.1', 0), provider(patch, requests)) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}/v1/chat/completions'
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def confirm(row, details):
+    # Escape control characters in all untrusted text before rendering.
+    print(json.dumps(dict(action=row, context=details), indent=2, ensure_ascii=True),
+          file=sys.stderr, flush=True)
+    print('Type the action hash to approve, or anything else to deny.', file=sys.stderr, flush=True)
+    return sys.stdin.readline().rstrip('\n') == row['action_hash']
+
+
+def demo(root, live=False):
     binary = Path(os.environ.get('OLLO_BIN', SOURCE / 'target/debug/ollo')).resolve(strict=True)
     gate = Path(os.environ.get('OLLO_GATE_BIN', binary.with_name('ollo-claux-gate'))).resolve(strict=True)
     claux = Path(os.environ['OLLO_TEST_CLAUX']).resolve(strict=True)
@@ -106,6 +132,8 @@ def demo(root):
                     cgroup_parent=group, prompt='Operator template', timeout_seconds=120,
                     memory_bytes=536870912, max_processes=32, cpu_quota_us=100000,
                     max_model_calls=2, max_gate_calls=2, allow_workspace_read=True)
+    if live:
+        template.update(timeout_seconds=480, max_model_calls=3)
     template_path = write_json(root / 'template.json', template)
 
     def cli(*args, timeout=30):
@@ -114,15 +142,28 @@ def demo(root):
         require(run.returncode == 0, f'{args[0]} failed: {run.stderr[:500]} {run.stdout[:800]}')
         return json.loads(run.stdout)
 
-    agent = cli('create', '--workspace', workspace, '--objective', PROMPT)['id']
+    model = os.environ['OLLO_EVAL_MODEL'] if live else 'scripted-fixture'
+    goal = PROMPT
+    if live:
+        goal = ('Call request_worker exactly once. Do not call workspace_read yourself. '
+                'Give the worker these instructions verbatim: ' + PROMPT +
+                ' Your final response must be just a unified diff editing the existing file. '
+                'Use headers --- a/tests/provider.rs and +++ b/tests/provider.rs and a valid '
+                'hunk with exact line counts. Use parse_response and json! already in scope. '
+                'Append exactly one #[test] checking .is_err(). No explanations.')
+    agent = cli('create', '--workspace', workspace, '--objective', goal)['id']
     for tool in ('workspace.read', 'claux.worker', 'worker.patch_apply', 'worker.patch_verify'):
         cli('grant', agent, '--tool', tool)
 
     approvals = []
 
-    def approve(action, tool):
+    def approve(action, tool, **details):
         row = next(r for r in cli('actions', agent) if r['id'] == action)
         require(row['tool'] == tool and row['status'] == 'approval_pending', 'unexpected action')
+        if live and not confirm(row, dict(agent=agent, revision=revision, model=model,
+                                          endpoint=os.environ['OLLO_EVAL_ENDPOINT'], **details)):
+            cli('deny', agent, action, '--action-hash', row['action_hash'])
+            raise SystemExit('Action denied. No further dispatch.')
         cli('approve', agent, action, '--action-hash', row['action_hash'],
             '--expires-at', str(int(time.time()) + 180))
         approvals.append(dict(tool=tool, id=action, action_hash=row['action_hash']))
@@ -130,30 +171,40 @@ def demo(root):
     read = cli('workspace-read-request', agent, '--path', TARGET)['action_id']
     approve(read, 'workspace.read')
     require(cli('workspace-read-execute', agent, read)['content'] == original, 'snapshot mismatch')
-    with http.server.HTTPServer(('127.0.0.1', 0), provider(patch, requests)) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            cli('configure', agent, '--endpoint', f'http://127.0.0.1:{server.server_port}/v1/chat/completions',
-                '--model', 'scripted-fixture', '--max-calls', '3', '--timeout-seconds', '90',
-                '--max-output-tokens', '2048')
-            cli('supervise', agent, '--allow-workers', '--worker-template', template_path, '--max-steps', '1')
-            pending = cli('actions', agent)[-1]
-            require(pending['args'] == dict(template, prompt=PROMPT), 'unexpected delegated specification')
-            worker = pending['id']
-            approve(worker, 'claux.worker')
-            cli('supervise', agent, '--allow-workers', '--max-steps', '1', timeout=150)
-        finally:
-            server.shutdown()
-            thread.join()
+    with endpoint_for(live, patch, requests) as endpoint:
+        auth = []
+        if live and (name := os.environ.get('OLLO_EVAL_CREDENTIAL_ENV')):
+            require(os.environ.get(name), 'configured credential environment variable is empty')
+            auth = ['--credential-env', name]
+        cli('configure', agent, '--endpoint', endpoint, '--model', model, *auth,
+            '--max-calls', '4' if live else '3', '--timeout-seconds', '150' if live else '90',
+            '--max-output-tokens', '2048')
+        cli('supervise', agent, '--allow-workers', '--worker-template', template_path,
+            '--max-steps', '1', timeout=170)
+        pending = cli('actions', agent)[-1]
+        require(pending['tool'] == 'claux.worker', 'supervisor did not request a worker')
+        prompt = pending['args']['prompt'] if live else PROMPT
+        require(pending['args'] == dict(template, prompt=prompt), 'unexpected delegated specification')
+        worker = pending['id']
+        approve(worker, 'claux.worker')
+        cli('supervise', agent, '--allow-workers', '--max-steps', '1',
+            timeout=template['timeout_seconds'] + 30)
 
     review = cli('observe', 'worker-review', agent, worker)
-    require(len(requests) == 3 and review['proposal']['content'].rstrip('\n') == patch.rstrip('\n'),
-            'unexpected proposal or provider calls')
+    proposal = review['proposal']['content']
+    if live:
+        write_json(root / 'proposal.json', review)
+    else:
+        require(len(requests) == 3 and proposal.rstrip('\n') == patch.rstrip('\n'),
+                'unexpected proposal or provider calls')
     apply = cli('worker-patch-apply-request', agent, worker, '--target', TARGET,
                 '--base-action-id', read, '--checkout', copy)['action_id']
-    approve(apply, 'worker.patch_apply')
+    approve(apply, 'worker.patch_apply', untrusted_patch=proposal)
     result = cli('worker-patch-apply-execute', agent, apply)
+    if live:
+        expected = (copy / TARGET).read_text()
+        require(expected.startswith(original) and expected[len(original):].count('#[test]') == 1,
+                'live edit must append exactly one test')
     require((copy / TARGET).read_bytes() == expected.encode() and result['worker_action_id'] == worker,
             'unexpected applied edit')
     files = dict(manifest)
@@ -162,7 +213,7 @@ def demo(root):
                 registry=str(registry.resolve(strict=True)), cgroup_parent=group)
     verify = cli('worker-patch-verify-request', agent, apply,
                  '--spec', write_json(root / 'verify.json', spec))['action_id']
-    approve(verify, 'worker.patch_verify')
+    approve(verify, 'worker.patch_verify', untrusted_patch=proposal)
     tests = cli('worker-patch-verify-execute', agent, verify, timeout=330)
     require(tests['status'] == 'passed' and tests['tests_passed'] == original.count('#[test]') + 1
             and tests['result_sha256'] == files[TARGET] == result['result_sha256']
@@ -175,12 +226,15 @@ def demo(root):
     for tree, hashes in [(workspace, manifest), (copy, files)]:
         require(all(digest((tree / name).read_bytes()) == h for name, h in hashes.items()), 'tree changed')
     calls = cli('calls', agent)
-    require(len(calls) == 3, 'unexpected journaled call count')
-    report = dict(status='passed', model='scripted-fixture', base_revision=revision, agent_id=agent,
-                  approvals=approvals, model_calls=len(calls), token_usage=None, applied=result, tests=tests,
-                  review_required=True, risks=['Scripted local model and approvals', 'Only provider tests ran',
+    require((2 <= len(calls) <= 4) if live else len(calls) == 3, 'unexpected journaled call count')
+    usage = [(call['response'] or {}).get('usage') for call in calls] if live else None
+    risk = 'Live model output requires review' if live else 'Scripted local model and approvals'
+    report = dict(status='passed', model=model, live=live, base_revision=revision, agent_id=agent,
+                  approvals=approvals, model_calls=len(calls), token_usage=usage, applied=result, tests=tests,
+                  review_required=True, risks=[risk, 'Only provider tests ran',
                                                'Passing test output does not prove correctness'])
-    if destination := os.environ.get('OLLO_EVAL_ARTIFACT_DIR'):
+    destination = root / 'results' if live else os.environ.get('OLLO_EVAL_ARTIFACT_DIR')
+    if destination:
         out = Path(destination)
         out.mkdir(mode=0o700, parents=True, exist_ok=False)
         (out / 'candidate.patch').write_bytes(review['proposal']['content'].encode())
@@ -191,5 +245,13 @@ def demo(root):
 
 
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory(prefix='ollo-self-host-') as directory:
-        demo(Path(directory))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--live', type=Path, metavar='NEW_RUN_DIR',
+                        help='Use the configured model, require manual approvals and retain private state')
+    args = parser.parse_args()
+    if args.live:
+        args.live.mkdir(mode=0o700, exist_ok=False)
+        demo(args.live.resolve(), live=True)
+    else:
+        with tempfile.TemporaryDirectory(prefix='ollo-self-host-') as directory:
+            demo(Path(directory))
