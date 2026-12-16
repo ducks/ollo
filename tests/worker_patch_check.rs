@@ -1114,4 +1114,173 @@ mod apply {
             "new\n"
         );
     }
+    #[cfg(target_arch = "x86_64")]
+    mod verify {
+        use super::*;
+        use ollo::patch_verify::{Spec, TOOL as VERIFY};
+        use sha2::{Digest, Sha256};
+        use std::path::PathBuf;
+
+        fn project() -> (tempfile::TempDir, Store, String, String, Spec) {
+            let (root, mut store, agent, apply) = fixture();
+            approve(&mut store, &agent, &apply);
+            store.execute_worker_patch_apply(&agent, &apply).unwrap();
+            store.grant(&agent, VERIFY).unwrap();
+            let copy = root.path().join("copy");
+            fs::create_dir(copy.join("tests")).unwrap();
+            let mut files = std::collections::BTreeMap::new();
+            for (name, content) in [
+                (
+                    "Cargo.toml",
+                    "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+                ),
+                (
+                    "Cargo.lock",
+                    "version = 4\n\n[[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub const VALUE:&str=include_str!(\"file.rs\");\n",
+                ),
+                (
+                    "tests/check.rs",
+                    "#[test] fn changed(){assert_eq!(fixture::VALUE, \"new\\n\");}\n",
+                ),
+                ("src/file.rs", "new\n"),
+            ] {
+                if name != "src/file.rs" {
+                    fs::write(copy.join(name), content).unwrap();
+                }
+                files.insert(name.to_string(), format!("{:x}", Sha256::digest(content)));
+            }
+            let dir = root.path().canonicalize().unwrap();
+            for part in ["cache", "index", "src"] {
+                fs::create_dir(dir.join(part)).unwrap();
+            }
+            let spec = Spec {
+                test: "check".into(),
+                files,
+                toolchain: dir.clone(),
+                registry: dir.clone(),
+                cgroup_parent: dir,
+            };
+            (root, store, agent, apply, spec)
+        }
+
+        #[test]
+        fn binds_runtime_application_and_all_inputs() {
+            let (root, mut store, agent, apply, mut spec) = project();
+            fs::create_dir(root.path().join("other")).unwrap();
+            let other = store
+                .create_agent("other", &root.path().join("other"))
+                .unwrap();
+            let duplicate =
+                |s: &Spec| serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap();
+            assert!(store
+                .request_patch_verify(&other, &apply, duplicate(&spec))
+                .is_err());
+            let hash = spec
+                .files
+                .insert("src/file.rs".into(), "0".repeat(64))
+                .unwrap();
+            assert!(store
+                .request_patch_verify(&agent, &apply, duplicate(&spec))
+                .is_err());
+            spec.files.insert("src/file.rs".into(), hash);
+            spec.test = "--help".into();
+            assert!(store
+                .request_patch_verify(&agent, &apply, duplicate(&spec))
+                .is_err());
+            spec.test = "check".into();
+            let id = store.request_patch_verify(&agent, &apply, spec).unwrap();
+            assert!(store.execute_patch_verify(&agent, &id).is_err());
+            approve(&mut store, &agent, &id);
+            fs::write(root.path().join("copy/tests/check.rs"), "changed").unwrap();
+            let error = store.execute_patch_verify(&agent, &id).unwrap_err();
+            assert!(error.to_string().contains("build input changed"), "{error}");
+            assert!(store.execute_patch_verify(&agent, &id).is_err());
+            assert_eq!(store.inspect(&agent).unwrap().state, "ready");
+        }
+
+        #[test]
+        fn refuses_target_drift_and_missing_cgroup_without_host_fallback() {
+            for changed in [true, false] {
+                let (root, mut store, agent, apply, spec) = project();
+                let id = store.request_patch_verify(&agent, &apply, spec).unwrap();
+                approve(&mut store, &agent, &id);
+                if changed {
+                    fs::write(root.path().join("copy/src/file.rs"), "old\n").unwrap();
+                }
+                let error = store.execute_patch_verify(&agent, &id).unwrap_err();
+                assert!(
+                    error.to_string().contains(if changed {
+                        "build input changed"
+                    } else {
+                        "cgroup v2"
+                    }),
+                    "{error}"
+                );
+                assert_eq!(
+                    store.actions(&agent).unwrap().last().unwrap()["status"],
+                    "failed_known"
+                );
+                assert!(store
+                    .events(&agent)
+                    .unwrap()
+                    .iter()
+                    .all(|e| e["kind"] != "worker_patch_tested"));
+            }
+        }
+
+        #[test]
+        #[ignore = "requires delegated cgroup v2, Bubblewrap and Rust toolchain"]
+        fn isolated_applied_edit() {
+            let (root, mut store, agent, apply, mut spec) = project();
+            spec.cgroup_parent = PathBuf::from(std::env::var_os("OLLO_TEST_CGROUP").unwrap());
+            spec.toolchain = PathBuf::from(std::env::var_os("OLLO_TEST_TOOLCHAIN").unwrap());
+            let worker = store.actions(&agent).unwrap()[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut negative: Spec =
+                serde_json::from_value(serde_json::to_value(&spec).unwrap()).unwrap();
+            let id = store.request_patch_verify(&agent, &apply, spec).unwrap();
+            approve(&mut store, &agent, &id);
+            let report = store.execute_patch_verify(&agent, &id).unwrap();
+            assert_eq!(report["status"], "passed", "{report}");
+            assert_eq!(report["tests_passed"], 1);
+            assert_eq!(report["apply_action_id"], apply);
+            let review = store.worker_review(&agent, &worker).unwrap();
+            assert_eq!(review["worker_verified"], false);
+            assert!(review["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["kind"] == "worker_patch_tested" && r["data"] == report));
+
+            let bad = r#"#[test] fn changed(){assert_eq!(fixture::VALUE, "old\n");}"#;
+            fs::write(root.path().join("copy/tests/check.rs"), bad).unwrap();
+            negative.files.insert(
+                "tests/check.rs".into(),
+                format!("{:x}", Sha256::digest(bad)),
+            );
+            let retry = store
+                .request_patch_verify(&agent, &apply, negative)
+                .unwrap();
+            approve(&mut store, &agent, &retry);
+            let failed = store.execute_patch_verify(&agent, &retry).unwrap();
+            assert_eq!(failed["status"], "failed", "{failed}");
+            assert_eq!(failed["exit_code"], 101);
+            assert_ne!(failed["manifest_sha256"], report["manifest_sha256"]);
+            assert_eq!(failed["result_sha256"], report["result_sha256"]);
+            assert_eq!(
+                store.actions(&agent).unwrap().last().unwrap()["status"],
+                "failed_known"
+            );
+            assert_eq!(
+                store.worker_review(&agent, &worker).unwrap()["worker_verified"],
+                false
+            );
+        }
+    }
 }

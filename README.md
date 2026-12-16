@@ -87,3 +87,5 @@ Run `ollo eval run --suite smoke` for an isolated, deterministic runtime check. 
 ## Disposable checkout edits
 
 On Linux, an operator can request and approve a single worker-proposed edit in a separate disposable checkout with `worker-patch-apply-request` and `worker-patch-apply-execute`. The worker stays read-only. See docs/evaluation.md for setup, limits and recovery.
+
+On Linux x86-64, `worker-patch-verify-request` and `worker-patch-verify-execute` run one separately approved offline Cargo integration test against a hash-checked snapshot of the applied edit. See docs/evaluation.md for the spec and sandbox requirements.
