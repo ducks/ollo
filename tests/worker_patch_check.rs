@@ -1232,6 +1232,159 @@ mod apply {
             }
         }
 
+        mod promotion {
+            use super::*;
+            use ollo::patch_promote::TOOL as PROMOTE;
+            use std::{path::Path, process::Command};
+
+            fn git(dir: &Path, args: &[&str]) -> String {
+                let output = Command::new("git")
+                    .current_dir(dir)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).unwrap().trim_end().into()
+            }
+
+            // Build a deterministic journal fixture without launching an external worker.
+            fn verified() -> (tempfile::TempDir, Store, String, String, PathBuf, String) {
+                let (root, mut store, agent, apply, spec) = project();
+                let repo = root.path().join("repo");
+                fs::create_dir(&repo).unwrap();
+                for name in spec.files.keys() {
+                    let dest = repo.join(name);
+                    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                    fs::copy(root.path().join("copy").join(name), dest).unwrap();
+                }
+                fs::write(repo.join("src/file.rs"), "old\n").unwrap();
+                git(&repo, &["init", "-b", "main"]);
+                git(&repo, &["config", "user.name", "Fixture"]);
+                git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+                git(&repo, &["add", "."]);
+                git(&repo, &["commit", "-m", "base"]);
+                let base = git(&repo, &["rev-parse", "HEAD"]);
+                let worker = store.actions(&agent).unwrap()[0]["id"].clone();
+                let report = json!({"source":"runtime","profile":"cargo_integration.v1","status":"passed",
+                    "action_id":worker,"apply_action_id":apply,"tests_passed":1,"exit_code":0,
+                    "test":spec.test,"result_sha256":spec.files["src/file.rs"],
+                    "manifest_sha256":format!("{:x}",Sha256::digest(serde_json::to_vec(&spec.files).unwrap()))});
+                let verify = store.request_patch_verify(&agent, &apply, spec).unwrap();
+                approve(&mut store, &agent, &verify);
+                store.claim_action(&agent, &verify).unwrap();
+                let mut report = report;
+                report["verification_action_id"] = json!(verify);
+                store
+                    .finish_action(&agent, &verify, true, &report.to_string())
+                    .unwrap();
+                store.grant(&agent, PROMOTE).unwrap();
+                assert!(store
+                    .request_patch_promote(&agent, &verify, &repo, &base, "feature/test", "test")
+                    .is_err());
+                let conn = rusqlite::Connection::open(root.path().join("db")).unwrap();
+                conn.execute(
+                    "INSERT INTO events(agent_id,kind,data) VALUES(?1,'worker_patch_tested',?2)",
+                    rusqlite::params![agent, report.to_string()],
+                )
+                .unwrap();
+                (root, store, agent, verify, repo, base)
+            }
+
+            #[test]
+            fn promotes_only_approved_file_and_preserves_dirty_index() {
+                let (_root, mut store, agent, verify, repo, base) = verified();
+                fs::write(repo.join("src/lib.rs"), "staged").unwrap();
+                git(&repo, &["add", "src/lib.rs"]);
+                fs::write(repo.join("src/lib.rs"), "unstaged").unwrap();
+                let before = fs::read(repo.join(".git/index")).unwrap();
+                let id = store
+                    .request_patch_promote(
+                        &agent,
+                        &verify,
+                        &repo,
+                        &base,
+                        "feature/test",
+                        "Add test",
+                    )
+                    .unwrap();
+                assert!(store.execute_patch_promote(&agent, &id).is_err());
+                approve(&mut store, &agent, &id);
+                let result = store.execute_patch_promote(&agent, &id).unwrap();
+                assert_eq!(git(&repo, &["rev-parse", "feature/test"]), result["commit"]);
+                assert_eq!(git(&repo, &["rev-parse", "feature/test^"]), base);
+                assert_eq!(
+                    git(&repo, &["diff", "--name-only", "main", "feature/test"]),
+                    "src/file.rs"
+                );
+                assert_eq!(git(&repo, &["show", "feature/test:src/file.rs"]), "new");
+                assert_eq!(git(&repo, &["branch", "--show-current"]), "main");
+                assert_eq!(fs::read(repo.join(".git/index")).unwrap(), before);
+                assert_eq!(
+                    fs::read_to_string(repo.join("src/lib.rs")).unwrap(),
+                    "unstaged"
+                );
+                assert!(store.execute_patch_promote(&agent, &id).is_err());
+            }
+
+            #[test]
+            fn rejects_wrong_inputs_and_branch_collision() {
+                let (_root, mut store, agent, verify, repo, base) = verified();
+                for name in ["main", "feature/../bad", "feature/test.lock"] {
+                    assert!(store
+                        .request_patch_promote(&agent, &verify, &repo, &base, name, "test")
+                        .is_err());
+                }
+                fs::write(repo.join("src/lib.rs"), "drift").unwrap();
+                git(&repo, &["commit", "-am", "changed"]);
+                let changed = git(&repo, &["rev-parse", "HEAD"]);
+                let err = store
+                    .request_patch_promote(&agent, &verify, &repo, &changed, "feature/test", "test")
+                    .unwrap_err();
+                assert!(err.to_string().contains("input differs"), "{err}");
+                let id = store
+                    .request_patch_promote(&agent, &verify, &repo, &base, "feature/test", "test")
+                    .unwrap();
+                approve(&mut store, &agent, &id);
+                git(&repo, &["branch", "feature/test"]);
+                assert!(store.execute_patch_promote(&agent, &id).is_err());
+                assert_eq!(git(&repo, &["rev-parse", "feature/test"]), changed);
+                assert_eq!(
+                    store.actions(&agent).unwrap().last().unwrap()["status"],
+                    "failed_known"
+                );
+            }
+
+            #[test]
+            fn journal_failure_leaves_planned_commit_for_reconciliation() {
+                let (root, mut store, agent, verify, repo, base) = verified();
+                let id = store
+                    .request_patch_promote(&agent, &verify, &repo, &base, "feature/test", "test")
+                    .unwrap();
+                approve(&mut store, &agent, &id);
+                let db = root.path().join("db");
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                conn.execute_batch("CREATE TRIGGER fail_create BEFORE INSERT ON events WHEN NEW.kind='worker_branch_created' BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+                assert!(store.execute_patch_promote(&agent, &id).is_err());
+                drop(conn);
+                drop(store);
+                let mut store = Store::open(&db).unwrap();
+                assert_eq!(store.inspect(&agent).unwrap().state, "needs_reconciliation");
+                let events = store.events(&agent).unwrap();
+                let plan = events
+                    .iter()
+                    .find(|e| e["kind"] == "worker_branch_planned")
+                    .unwrap();
+                assert_eq!(
+                    plan["data"]["commit"],
+                    git(&repo, &["rev-parse", "feature/test"])
+                );
+                assert!(store.execute_patch_promote(&agent, &id).is_err());
+            }
+        }
         #[test]
         #[ignore = "requires delegated cgroup v2, Bubblewrap and Rust toolchain"]
         fn isolated_applied_edit() {

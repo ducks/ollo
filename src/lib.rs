@@ -11,6 +11,8 @@ pub mod managed_worker;
 pub mod patch_apply;
 pub mod patch_check;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod patch_promote;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod patch_verify;
 pub mod provider;
 pub mod provider_bridge;

@@ -89,3 +89,5 @@ Run `ollo eval run --suite smoke` for an isolated, deterministic runtime check. 
 On Linux, an operator can request and approve a single worker-proposed edit in a separate disposable checkout with `worker-patch-apply-request` and `worker-patch-apply-execute`. The worker stays read-only. See docs/evaluation.md for setup, limits and recovery.
 
 On Linux x86-64, `worker-patch-verify-request` and `worker-patch-verify-execute` run one separately approved offline Cargo integration test against a hash-checked snapshot of the applied edit. See docs/evaluation.md for the spec and sandbox requirements.
+
+An operator can promote a passed runtime verification to a new local feature branch using `worker-patch-promote-request` and `worker-patch-promote-execute`. Ollo reconstructs the tested edit from Git and the journal, leaving the active checkout in place. See docs/evaluation.md for approval, Git requirements and recovery.

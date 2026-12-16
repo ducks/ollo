@@ -1284,7 +1284,7 @@ impl Store {
             "worker proposal exceeds review limit"
         );
         let proposal_hash = format!("{:x}", Sha256::digest(proposal.as_bytes()));
-        let mut stmt = tx.prepare("SELECT seq,kind,data FROM events WHERE agent_id=?1 AND kind IN ('worker_patch_checked','worker_evidence_submitted','worker_patch_tested') AND json_extract(data,'$.action_id')=?2 ORDER BY seq LIMIT 33")?;
+        let mut stmt = tx.prepare("SELECT seq,kind,data FROM events WHERE agent_id=?1 AND kind IN ('worker_patch_checked','worker_evidence_submitted','worker_patch_tested','worker_branch_created') AND json_extract(data,'$.action_id')=?2 ORDER BY seq LIMIT 33")?;
         let rows = stmt.query_map(params![agent, action], |r| {
             Ok((
                 r.get::<_, i64>(0)?,

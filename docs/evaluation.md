@@ -310,3 +310,46 @@ the previous diff, rejection reason and an exact append header. Its workspace
 read policy is disabled. It needs a separate approval and has one model call.
 The original proposal and failed check remain available in rejected.json.
 The normal edit and test approval steps still apply.
+
+## Promote a tested edit to a local review branch
+
+Use the retained live database, the verification action ID in report.json
+and the full base_revision from that report. Inspect the diff and decide
+whether the test is sufficient. The intended branch is a new local feature/
+branch with one commit on the chosen base. A merge or push is a separate
+operator decision. No model calls or additional tests are made here.
+
+```sh
+ollo --db "$DB" observe worker-review "$AGENT" "$WORKER"
+ollo --db "$DB" grant "$AGENT" --tool worker.patch_promote
+ollo --db "$DB" worker-patch-promote-request "$AGENT" "$VERIFY" \
+  --repo "$PWD" --base "$BASE" --branch "$BRANCH" --subject "$SUBJECT"
+ollo --db "$DB" actions "$AGENT"
+# Inspect the proposed repository, parent, ref, commit subject and evidence.
+ollo --db "$DB" approve "$AGENT" "$PROMOTE" --action-hash "$HASH" --expires-at "$EXPIRY"
+ollo --db "$DB" worker-patch-promote-execute "$AGENT" "$PROMOTE"
+git diff "$BASE" "$BRANCH"
+```
+
+Only the operator can dispatch this command. Use a trusted, quiescent Linux
+x86-64 repository with a real .git directory and a configured Git identity.
+The request checks the journal for a passing runtime test, reconstructs the
+edit from the worker proposal and original Git blob, and checks every file
+in the test manifest against the proposed snapshot. Other repository files
+are inherited unchanged from the selected commit. Only the manifest inputs
+were exercised in the sandbox. Promotion supports ordinary non-executable
+files. The disposable checkout is never copied into the repository.
+
+Execution repeats the checks after claiming exact approval. It uses
+/usr/bin/git with a temporary index, disabled hooks and an unsigned commit.
+The commit records the verification ID and result digest. Git creates the
+ref only if absent. The active worktree, its index and existing refs are
+left alone. Use this path only where local unsigned review branches without
+hooks are permitted.
+
+If the process stops after writing objects, unreachable Git objects may
+remain. For an uncertain action, inspect worker_branch_planned in the agent
+logs and compare its commit with the actual ref, parent and diff. Resolve
+the outcome with the owner reconcile command after inspection. Never
+assume an interrupted promotion needs a retry. A successful operation adds
+worker_branch_created to the worker review history.

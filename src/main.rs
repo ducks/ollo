@@ -98,6 +98,26 @@ enum Command {
         #[arg(long)]
         report: PathBuf,
     },
+    /// Propose creating a local feature branch from a passed runtime verification.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    WorkerPatchPromoteRequest {
+        agent: String,
+        action: String,
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        base: String,
+        #[arg(long)]
+        branch: String,
+        #[arg(long)]
+        subject: String,
+    },
+    /// Create an approved review branch without checking it out.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    WorkerPatchPromoteExecute {
+        agent: String,
+        action: String,
+    },
     /// Request an isolated Cargo test of an applied patch.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     WorkerPatchVerifyRequest {
@@ -625,6 +645,12 @@ async fn main() -> Result<()> {
             let recorded = store.record_worker_evidence(&agent, &action, &bytes)?;
             json!({"recorded":recorded,"source":"operator_submitted","action_id":action})
         }
+        #[cfg(all(target_os="linux",target_arch="x86_64"))]
+        Command::WorkerPatchPromoteRequest {agent,action,repo,base,branch,subject}=>{
+            json!({"action_id":store.request_patch_promote(&agent,&action,&repo,&base,&branch,&subject)?})
+        }
+        #[cfg(all(target_os="linux",target_arch="x86_64"))]
+        Command::WorkerPatchPromoteExecute {agent,action}=>store.execute_patch_promote(&agent,&action)?,
         #[cfg(all(target_os="linux",target_arch="x86_64"))]
         Command::WorkerPatchVerifyRequest {agent,action,spec}=>{
             use std::io::Read;
