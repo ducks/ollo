@@ -73,9 +73,21 @@ pub(crate) fn validate(
         root.is_dir() && root.dev().to_string() == device && root.ino().to_string() == inode,
         "workspace identity changed"
     );
+    let file = open_beneath(workspace, relative, libc::O_PATH)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file()
+            && metadata.nlink() == 1
+            && metadata.len() <= crate::workspace::MAX_READ_BYTES as u64,
+        "file is not an eligible bounded regular file"
+    );
+    Ok(())
+}
+
+pub(crate) fn open_beneath(workspace: &File, relative: &Path, flags: i32) -> Result<File> {
     let path = CString::new(relative.as_os_str().as_bytes())?;
     let how = OpenHow {
-        flags: (libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
+        flags: (flags | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
         mode: 0,
         resolve: 0x01 | 0x02 | 0x04 | 0x08,
     };
@@ -94,13 +106,5 @@ pub(crate) fn validate(
         return Err(std::io::Error::last_os_error().into());
     }
     // SAFETY: openat2 returned a fresh file descriptor.
-    let file = unsafe { File::from_raw_fd(fd as i32) };
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file()
-            && metadata.nlink() == 1
-            && metadata.len() <= crate::workspace::MAX_READ_BYTES as u64,
-        "file is not an eligible bounded regular file"
-    );
-    Ok(())
+    Ok(unsafe { File::from_raw_fd(fd as i32) })
 }

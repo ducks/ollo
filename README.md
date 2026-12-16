@@ -83,3 +83,7 @@ Providers are trusted code compiled into Ollo; no sandbox is involved. Their ava
 ## Runtime evaluations
 
 Run `ollo eval run --suite smoke` for an isolated, deterministic runtime check. It uses scripted model decisions rather than contacting a model; see [evaluation.md](docs/evaluation.md) for the checks, result format, and limits.
+
+## Disposable checkout edits
+
+On Linux, an operator can request and approve a single worker-proposed edit in a separate disposable checkout with `worker-patch-apply-request` and `worker-patch-apply-execute`. The worker stays read-only. See docs/evaluation.md for setup, limits and recovery.

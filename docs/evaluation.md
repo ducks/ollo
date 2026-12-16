@@ -94,3 +94,44 @@ For drift detection, `kind: "edit_against_fresh_read"` additionally requires `fr
 `ollo --db state.db observe worker-review AGENT ACTION` returns a bounded JSON review package from a single database snapshot, including the exact untrusted worker proposal, its digest, and up to 32 historical structural-check and operator-submitted evidence records for that worker action. `checks_truncated` is true when additional records exist. It is read-only and can be used while the supervisor owns the database. The proposal may contain private information; save or share the output deliberately.
 
 The package does not apply the patch or re-check the current workspace, and it does not promote any result to verified. Operator-submitted reports remain assertions; their full contents must be retained separately. A successful structural or snapshot check says only what that check examined. The optional self-patch evaluation artifact directory includes this package as `review.json`.
+
+## Apply a reviewed edit in a disposable checkout (Linux)
+
+Prepare a separate private copy of the source tree outside the agent workspace and
+away from the Ollo database. The operator supplies this directory and is responsible
+for ensuring it is disposable. Ollo does not clone it or establish Git history.
+Keep both trees quiescent, with no bind aliases, concurrent writers, build watchers
+or automatic execution. Use a successful worker proposal and a separately approved
+workspace read of the original target from the same agent.
+
+```sh
+ollo --db state.db grant "$AGENT" --tool worker.patch_apply
+ollo --db state.db observe worker-review "$AGENT" "$WORKER"
+ollo --db state.db worker-patch-apply-request "$AGENT" "$WORKER" \
+  --target src/example.rs --base-action-id "$READ" --checkout "$COPY"
+ollo --db state.db actions "$AGENT"
+# Inspect the new APPLY action, checkout, proposal, read and digests before approving.
+ollo --db state.db approve "$AGENT" "$APPLY" --action-hash "$HASH" --expires-at "$EXPIRY"
+ollo --db state.db worker-patch-apply-execute "$AGENT" "$APPLY"
+```
+
+The request runs the recorded-read check. The separate apply approval covers
+a live read of the source and copy and replacement of just that target in the
+copy. The checkout root is pinned by canonical path, device and inode. Both
+files must still match the approved base bytes. Linux openat2 rejects symlinks
+and mount crossings beneath each root. The edit supports a single existing
+regular, single-link LF text file, with an 8 KiB limit on input and output.
+The destination must be non-executable and owner-readable and writable.
+Replacement preserves ordinary permission bits. Ownership, ACLs and extended
+attributes are not copied. No other files are compared. The final byte check
+and rename are separate operations, so this requires a trusted, idle host.
+
+Ollo syncs a new sibling staging file, renames it over the target, syncs the
+parent directory and reads back the result. The action outcome records digests
+and byte count. No code runs and the worker remains unverified. Only the
+operator CLI dispatches this action. A failed preflight consumes approval.
+After interruption or an uncertain write, inspect the target against the
+approved hashes and check its directory for .ollo-edit-ACTION_ID. Resolve any
+staging file manually before using the owner command
+`reconcile AGENT APPLY --resolution applied|not_applied --evidence 'what was checked'`.
+Recovery never replays the edit.

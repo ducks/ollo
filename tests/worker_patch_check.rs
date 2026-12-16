@@ -927,3 +927,191 @@ async fn agent_fresh_read_check_is_approval_bound() {
         "old\n"
     );
 }
+
+#[cfg(target_os = "linux")]
+mod apply {
+    use super::*;
+    use ollo::patch_apply::TOOL;
+    use std::fs;
+    const EDIT: &str = "--- a/src/file.rs\n+++ b/src/file.rs\n@@ -1 +1 @@\n-old\n+new\n";
+    fn approve(store: &mut Store, agent: &str, action: &str) {
+        let actions = store.actions(agent).unwrap();
+        let row = actions.iter().find(|a| a["id"] == action).unwrap();
+        store
+            .decide(
+                agent,
+                action,
+                row["action_hash"].as_str().unwrap(),
+                true,
+                i64::MAX,
+            )
+            .unwrap();
+    }
+    fn fixture() -> (tempfile::TempDir, Store, String, String) {
+        let (root, mut store, agent, worker) = setup(EDIT);
+        let checkout = root.path().join("copy");
+        let work = root.path().join("work");
+        for dir in [&checkout, &work] {
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("src/file.rs"), "old\n").unwrap();
+        }
+        store.grant(&agent, ollo::workspace::READ_TOOL).unwrap();
+        store.grant(&agent, TOOL).unwrap();
+        let read = store.request_workspace_read(&agent, "src/file.rs").unwrap();
+        approve(&mut store, &agent, &read);
+        store.execute_workspace_read(&agent, &read).unwrap();
+        assert!(store
+            .request_worker_patch_apply(&agent, &worker, "src/file.rs", &read, &work)
+            .is_err());
+        assert!(store
+            .request_worker_patch_apply(&agent, &worker, "src/file.rs", &worker, &checkout)
+            .is_err());
+        let action = store
+            .request_worker_patch_apply(&agent, &worker, "src/file.rs", &read, &checkout)
+            .unwrap();
+        (root, store, agent, action)
+    }
+    #[test]
+    fn exact_approval_edits_only_the_copy_once() {
+        let (root, mut store, agent, action) = fixture();
+        let file = root.path().join("copy/src/file.rs");
+        assert!(store.execute_worker_patch_apply(&agent, &action).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
+        approve(&mut store, &agent, &action);
+        let result = store.execute_worker_patch_apply(&agent, &action).unwrap();
+        assert_eq!(result["verified"], false);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
+        assert_eq!(
+            fs::read_to_string(root.path().join("work/src/file.rs")).unwrap(),
+            "old\n"
+        );
+        drop(store);
+        let mut store = Store::open(&root.path().join("db")).unwrap();
+        assert!(store.execute_worker_patch_apply(&agent, &action).is_err());
+        let actions = store.actions(&agent).unwrap();
+        let row = actions.iter().find(|a| a["id"] == action).unwrap();
+        assert_eq!(row["status"], "succeeded");
+        assert_eq!(
+            serde_json::from_str::<Value>(row["outcome"].as_str().unwrap()).unwrap(),
+            result
+        );
+    }
+    #[test]
+    fn refuses_drift_links_and_checkout_replacement_before_staging() {
+        for case in ["source", "destination", "symlink", "hardlink", "replace"] {
+            let (root, mut store, agent, action) = fixture();
+            approve(&mut store, &agent, &action);
+            let dir = root.path().join("copy");
+            let file = dir.join("src/file.rs");
+            let source = root.path().join("work/src/file.rs");
+            match case {
+                "source" => fs::write(&source, "drift\n").unwrap(),
+                "destination" => fs::write(&file, "drift\n").unwrap(),
+                "symlink" => {
+                    fs::remove_dir_all(dir.join("src")).unwrap();
+                    std::os::unix::fs::symlink(source.parent().unwrap(), dir.join("src")).unwrap();
+                }
+                "hardlink" => {
+                    fs::remove_file(&file).unwrap();
+                    fs::hard_link(&source, &file).unwrap();
+                }
+                _ => {
+                    fs::rename(&dir, root.path().join("original")).unwrap();
+                    fs::create_dir_all(dir.join("src")).unwrap();
+                    fs::write(&file, "old\n").unwrap();
+                }
+            }
+            assert!(
+                store.execute_worker_patch_apply(&agent, &action).is_err(),
+                "{case}"
+            );
+            assert_ne!(fs::read_to_string(file).unwrap(), "new\n");
+            assert_ne!(fs::read_to_string(source).unwrap(), "new\n");
+            assert_eq!(
+                store
+                    .actions(&agent)
+                    .unwrap()
+                    .iter()
+                    .find(|a| a["id"] == action)
+                    .unwrap()["status"],
+                "failed_known"
+            );
+        }
+    }
+    #[test]
+    fn staging_collision_requires_reconciliation_without_replay() {
+        let (root, mut store, agent, action) = fixture();
+        approve(&mut store, &agent, &action);
+        let dir = root.path().join("copy/src");
+        let stage = dir.join(format!(".ollo-edit-{action}"));
+        fs::write(&stage, "keep").unwrap();
+        assert!(store.execute_worker_patch_apply(&agent, &action).is_err());
+        drop(store);
+        let mut store = Store::open(&root.path().join("db")).unwrap();
+        assert_eq!(
+            store
+                .actions(&agent)
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == action)
+                .unwrap()["status"],
+            "outcome_unknown"
+        );
+        assert!(store.execute_worker_patch_apply(&agent, &action).is_err());
+        assert_eq!(fs::read_to_string(stage).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(dir.join("file.rs")).unwrap(), "old\n");
+    }
+
+    #[test]
+    fn journal_failure_after_rename_requires_reconciliation() {
+        let (root, mut store, agent, action) = fixture();
+        approve(&mut store, &agent, &action);
+        let db = root.path().join("db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_apply BEFORE UPDATE OF status ON actions
+            WHEN NEW.tool='worker.patch_apply' AND OLD.status='started' AND NEW.status='succeeded'
+            BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+        assert!(store.execute_worker_patch_apply(&agent, &action).is_err());
+        drop(conn);
+        drop(store);
+        let mut store = Store::open(&db).unwrap();
+        assert_eq!(store.inspect(&agent).unwrap().state, "needs_reconciliation");
+        assert_eq!(
+            fs::read_to_string(root.path().join("copy/src/file.rs")).unwrap(),
+            "new\n"
+        );
+        assert!(store.execute_worker_patch_apply(&agent, &action).is_err());
+        store
+            .reconcile(&agent, &action, "applied", "checked result on disk")
+            .unwrap();
+        assert!(store.execute_worker_patch_apply(&agent, &action).is_err());
+    }
+
+    #[test]
+    fn cli_dispatches_approved_edit() {
+        let (root, mut store, agent, action) = fixture();
+        approve(&mut store, &agent, &action);
+        drop(store);
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_ollo"))
+            .arg("--db")
+            .arg(root.path().join("db"))
+            .args(["worker-patch-apply-execute", &agent, &action])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let result: Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(result["bytes"], 4);
+        assert_eq!(result["code_executed"], false);
+        assert_eq!(
+            fs::read_to_string(root.path().join("copy/src/file.rs")).unwrap(),
+            "new\n"
+        );
+    }
+}
