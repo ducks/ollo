@@ -212,3 +212,45 @@ above and run the following inside the delegated scope.
 ```sh
 OLLO_TEST_CGROUP="$cg" cargo test --offline --test worker_patch_check isolated_applied_edit -- --ignored
 ```
+
+## Scripted self-hosting demonstration
+
+Run tests/self_host_demo.py to exercise the full local path on Linux x86-64.
+Use a trusted Ollo revision, a compatible Claux debug binary, Bubblewrap,
+socat, a populated offline registry and the delegated systemd setup described
+in docs/claux-integration.md. Build Ollo first. The example assumes a sibling
+Claux checkout and creates a new private results directory.
+
+```sh
+cargo build --offline
+export OLLO_TEST_CLAUX="$HOME/dev/claux/target/debug/claux"
+export OLLO_TEST_TOOLCHAIN="$(dirname "$(dirname "$(rustup which rustc)")")"
+export OLLO_EVAL_ARTIFACT_DIR="$(mktemp -d)/results"
+systemd-run --user --scope -p Delegate=yes --working-directory="$PWD" --quiet /bin/sh -ec '
+  cg=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
+  mkdir "$cg/harness"
+  printf 0 > "$cg/harness/cgroup.procs"
+  printf "+cpu +memory +pids" > "$cg/cgroup.subtree_control"
+  OLLO_TEST_CGROUP="$cg" python3 tests/self_host_demo.py
+'
+printf '%s\n' "$OLLO_EVAL_ARTIFACT_DIR"
+```
+
+The fixture takes Cargo.toml, Cargo.lock, Rust sources and tests/provider.rs
+from one Git commit. It creates two temporary trees and a private database.
+A loopback provider scripts one supervisor delegation and two Claux turns.
+The real worker reads the existing provider tests and returns a predefined
+diff adding a regression test for missing choices. The fixture checks the
+exact candidate before authorizing the edit. It supplies separate exact
+approvals for the read, worker, application and verification. This automation
+is specific to the scripted fixture. Never substitute a live endpoint.
+
+The verifier builds the edited snapshot offline, runs the provider integration
+target and checks the passing test count against the original count plus one.
+The demo also checks both trees and the runtime evidence after reopening the
+database. It removes the database and disposable trees on exit. Set
+OLLO_EVAL_ARTIFACT_DIR to a new directory to retain candidate.patch,
+manifest.json, review.json and report.json on success. Review these together.
+The report counts model calls, with token usage unavailable for the scripted
+fixture. It does not assess model quality, accept the proposal or modify the
+developer checkout.
