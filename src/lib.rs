@@ -7,6 +7,8 @@ pub mod claux_ipc;
 pub mod eval;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod managed_worker;
+#[cfg(target_os = "linux")]
+pub mod patch_apply;
 pub mod patch_check;
 pub mod provider;
 pub mod provider_bridge;

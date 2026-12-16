@@ -98,6 +98,24 @@ enum Command {
         #[arg(long)]
         report: PathBuf,
     },
+    /// Propose an edit in a separate operator-provided disposable checkout.
+    #[cfg(target_os = "linux")]
+    WorkerPatchApplyRequest {
+        agent: String,
+        action: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        base_action_id: String,
+        #[arg(long)]
+        checkout: PathBuf,
+    },
+    /// Execute an exactly approved disposable checkout edit.
+    #[cfg(target_os = "linux")]
+    WorkerPatchApplyExecute {
+        agent: String,
+        action: String,
+    },
     /// Check the structure of a journaled worker's single-file patch.
     WorkerPatchCheck {
         agent: String,
@@ -593,6 +611,12 @@ async fn main() -> Result<()> {
             let recorded = store.record_worker_evidence(&agent, &action, &bytes)?;
             json!({"recorded":recorded,"source":"operator_submitted","action_id":action})
         }
+        #[cfg(target_os = "linux")]
+        Command::WorkerPatchApplyRequest { agent, action, target, base_action_id, checkout } => {
+            json!({"action_id":store.request_worker_patch_apply(&agent,&action,&target,&base_action_id,&checkout)?})
+        }
+        #[cfg(target_os = "linux")]
+        Command::WorkerPatchApplyExecute { agent, action } => store.execute_worker_patch_apply(&agent,&action)?,
         Command::WorkerPatchCheck { agent, action, target, kind, base_action_id, fresh_read_action_id } => {
             let kind = match kind.as_str() { "edit" => ollo::patch_check::CheckKind::Edit, "edit_against_read" => ollo::patch_check::CheckKind::EditAgainstRead, "edit_against_fresh_read" => ollo::patch_check::CheckKind::EditAgainstFreshRead, _ => ollo::patch_check::CheckKind::NewFile };
             let check = store.check_worker_patch_with_fresh_read(&agent, &action, &target, kind, base_action_id.as_deref(), fresh_read_action_id.as_deref())?;
