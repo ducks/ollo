@@ -9,7 +9,8 @@ use std::{
 #[test]
 #[ignore = "requires loopback sockets"]
 fn fixed_upstream_discards_worker_headers_and_journals_streams() {
-    for complete in [true, false] {
+    for case in ["complete", "interrupted", "http"] {
+        let complete = case == "complete";
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!(
             "http://{}/v1/chat/completions",
@@ -40,6 +41,10 @@ fn fixed_upstream_discards_worker_headers_and_journals_streams() {
             reader.read_exact(&mut body).unwrap();
             let req: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(req["model"], "fixture");
+            if case == "http" {
+                socket.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 7\r\nConnection: close\r\n\r\nprivate").unwrap();
+                return;
+            }
             let payload = if complete {
                 "data: {\"choices\":[],\"usage\":{\"total_tokens\":3}}\n\ndata: [DONE]\n\n"
             } else {
@@ -97,6 +102,14 @@ fn fixed_upstream_discards_worker_headers_and_journals_streams() {
         } else {
             assert!(result.is_err());
             assert!(output.is_empty());
+            let events = store.events(&agent).unwrap();
+            let failure = &events.last().unwrap()["data"]["diagnostic"];
+            if case == "http" {
+                assert_eq!(failure, &json!({"kind":"http","status":503}));
+            } else {
+                assert_eq!(failure, &json!({"kind":"response_interrupted"}));
+            }
+            assert!(!json!(events).to_string().contains("private"));
             assert_eq!(store.inspect(&agent).unwrap().state, "needs_reconciliation");
             assert_eq!(
                 store.model_calls(&agent).unwrap()[0]["status"],

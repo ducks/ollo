@@ -47,6 +47,13 @@ enum Command {
     Advance {
         agent: String,
     },
+    /// Continue one operator-configured development task until approval or a safe stop.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Coordinate {
+        agent: String,
+        #[arg(long)]
+        spec: PathBuf,
+    },
     /// Run bounded agent turns and approved actions until a stopping condition.
     Supervise {
         agent: String,
@@ -572,6 +579,17 @@ async fn main() -> Result<()> {
         } => json!({"id":store.create_agent(&objective,&workspace)?}),
         Command::List => serde_json::to_value(store.list()?)?,
         Command::Advance { agent } => ollo::agent::advance(&mut store, &agent).await?,
+        #[cfg(all(target_os="linux",target_arch="x86_64"))]
+        Command::Coordinate {agent,spec}=>{
+            use std::io::Read;
+            let file=std::fs::File::open(spec)?;
+            anyhow::ensure!(file.metadata()?.is_file(),"expected regular coordination spec");
+            let mut data=Vec::new();
+            file.take(131073).read_to_end(&mut data)?;
+            anyhow::ensure!(data.len()<=131072,"coordination spec too large");
+            let spec=serde_json::from_slice(&data)?;
+            ollo::coordination::run(&mut store,&agent,&spec,&mut ollo::supervisor::LiveModel).await?
+        }
         Command::Supervise {
             agent,
             max_steps,

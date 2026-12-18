@@ -31,7 +31,7 @@ pub const TOOL: &str = "worker.patch_verify";
 const PROFILE: &str = "cargo_integration.v1";
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
     pub test: String,
@@ -43,7 +43,7 @@ pub struct Spec {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Plan {
+pub(crate) struct Plan {
     profile: String,
     apply_action_id: String,
     apply_hash: String,
@@ -63,7 +63,7 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 impl Store {
-    fn verification_plan(&self, agent: &str, apply: &str, spec: Spec) -> Result<Plan> {
+    pub(crate) fn verification_plan(&self, agent: &str, apply: &str, spec: Spec) -> Result<Plan> {
         let (args, outcome, apply_hash): (String, String, String) = self.conn.query_row(
             "SELECT args,outcome,action_hash FROM actions WHERE agent_id=?1 AND id=?2 AND tool=?3 AND status='succeeded'
              AND EXISTS(SELECT 1 FROM events WHERE agent_id=?1 AND kind='action_finished' AND json_extract(data,'$.action_id')=?2 AND json_extract(data,'$.success')=1)",

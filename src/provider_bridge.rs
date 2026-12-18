@@ -1,5 +1,6 @@
 //! Request validation for a future supervisor-owned provider bridge.
 //! This module does not dispatch requests or grant a model-call budget.
+use crate::provider::FailureDiagnostic;
 use crate::{provider::ProviderConfig, store::Store};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -30,7 +31,7 @@ pub fn finish(
     bytes: usize,
     usage: Option<Value>,
 ) -> Result<()> {
-    store.finish_worker_model_call(agent, parent, call, success, bytes, usage)
+    store.finish_worker_model_call(agent, parent, call, success, bytes, usage, None)
 }
 
 /// Validate a single chat request before any budget reservation or dispatch.
@@ -297,7 +298,7 @@ async fn serve_one_with_timeout<R: std::io::Read, W: std::io::Write>(
     .await
     {
         Ok(result) => result,
-        Err(_) => Err(anyhow::anyhow!("provider deadline exceeded")),
+        Err(_) => Err(FailureDiagnostic::Timeout.into()),
     };
     match result {
         Ok((payload, usage)) => {
@@ -310,7 +311,16 @@ async fn serve_one_with_timeout<R: std::io::Read, W: std::io::Write>(
             Ok(())
         }
         Err(err) => {
-            finish(store, agent, parent, &call, false, 0, None)
+            store
+                .finish_worker_model_call(
+                    agent,
+                    parent,
+                    &call,
+                    false,
+                    0,
+                    None,
+                    Some(crate::provider::failure_diagnostic(&err)),
+                )
                 .context("cannot journal uncertain provider call")?;
             Err(err)
         }
@@ -335,11 +345,19 @@ async fn fetch_stream(
         ensure!(!key.is_empty(), "provider credential unavailable");
         builder = builder.bearer_auth(key);
     }
-    let mut response = builder.send().await.context("provider request failed")?;
-    ensure!(
-        response.status().is_success(),
-        "provider request returned an error status"
-    );
+    let mut response = builder.send().await.map_err(|e| {
+        if e.is_timeout() {
+            FailureDiagnostic::Timeout
+        } else {
+            FailureDiagnostic::Transport
+        }
+    })?;
+    if !response.status().is_success() {
+        return Err(FailureDiagnostic::Http {
+            status: response.status().as_u16(),
+        }
+        .into());
+    }
     let mime = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -352,11 +370,13 @@ async fn fetch_stream(
         "provider did not return an event stream"
     );
     let mut payload = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .context("provider response interrupted")?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+            FailureDiagnostic::Timeout
+        } else {
+            FailureDiagnostic::ResponseInterrupted
+        }
+    })? {
         ensure!(
             payload.len().saturating_add(chunk.len()) <= MAX_RESPONSE,
             "provider response too large"
@@ -389,7 +409,7 @@ async fn fetch_stream(
             }
         }
     }
-    ensure!(done, "provider stream did not finish");
+    ensure!(done, FailureDiagnostic::ResponseInterrupted);
     Ok((payload, usage))
 }
 

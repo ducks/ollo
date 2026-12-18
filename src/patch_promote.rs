@@ -21,7 +21,7 @@ pub const TOOL: &str = "worker.patch_promote";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Promotion {
+pub(crate) struct Promotion {
     repo: PathBuf,
     device: u64,
     inode: u64,
@@ -44,13 +44,13 @@ fn oid(s: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-struct Git {
+pub(crate) struct Git {
     repo: PathBuf,
     temp: tempfile::TempDir,
 }
 
 impl Git {
-    fn open(repo: &Path) -> Result<Self> {
+    pub(crate) fn open(repo: &Path) -> Result<Self> {
         let repo = repo.canonicalize()?;
         ensure!(
             repo.join(".git").symlink_metadata()?.is_dir(),
@@ -209,7 +209,7 @@ impl Git {
 }
 
 impl Store {
-    fn promotion_plan(
+    pub(crate) fn promotion_plan(
         &self,
         agent: &str,
         verify: &str,

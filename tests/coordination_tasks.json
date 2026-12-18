@@ -1,0 +1,12 @@
+[
+  {"name":"increment","goal":"Return the input plus one","old":"x","new":"x + 1","examples":[[2,3],[-1,0]],"fault":"none"},
+  {"name":"double","goal":"Return twice the input","old":"x + 2","new":"x * 2","examples":[[3,6],[-1,-2]],"fault":"bad_diff"},
+  {"name":"square","goal":"Return the square of the input","old":"x + x","new":"x * x","examples":[[3,9],[-2,4]],"fault":"test_failure"},
+  {"name":"negate","goal":"Negate the input","old":"x","new":"-x","examples":[[2,-2],[-3,3]],"fault":"worker_first"},
+  {"name":"absolute","goal":"Return the absolute value","old":"x","new":"x.abs()","examples":[[-2,2],[3,3]],"fault":"drift"},
+  {"name":"halve","goal":"Divide by two","old":"x","new":"x / 2","examples":[[8,4],[5,2]],"fault":"denial"},
+  {"name":"decrement","goal":"Subtract one","old":"x","new":"x - 1","examples":[[2,1],[0,-1]],"fault":"provider_failure"},
+  {"name":"nonnegative","goal":"Clamp negative inputs to zero","old":"x","new":"x.max(0)","examples":[[-1,0],[2,2]],"fault":"crash"},
+  {"name":"triple","goal":"Multiply by three","old":"x","new":"x * 3","examples":[[3,9],[-2,-6]],"fault":"budget"},
+  {"name":"remainder","goal":"Return the remainder after division by two","old":"x","new":"x % 2","examples":[[5,1],[8,0]],"fault":"unauthorized"}
+]

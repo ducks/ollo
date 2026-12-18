@@ -717,6 +717,7 @@ impl Store {
     }
 
     /// A failed or interrupted stream is uncertain and halts its parent.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_worker_model_call(
         &mut self,
         agent: &str,
@@ -725,6 +726,7 @@ impl Store {
         success: bool,
         bytes: usize,
         usage: Option<Value>,
+        diagnostic: Option<crate::provider::FailureDiagnostic>,
     ) -> Result<()> {
         ensure!(bytes <= 2 * 1024 * 1024, "provider response too large");
         if let Some(value) = &usage {
@@ -760,7 +762,7 @@ impl Store {
             } else {
                 "worker_model_outcome_unknown"
             },
-            json!({"call_id":call,"parent_action_id":parent,"bytes":bytes,"usage":usage}),
+            json!({"call_id":call,"parent_action_id":parent,"bytes":bytes,"usage":usage,"diagnostic":diagnostic}),
         )?;
         tx.commit()?;
         Ok(())
@@ -937,31 +939,7 @@ impl Store {
         reply: &ModelReply,
         worker_template: Option<&Value>,
     ) -> Result<Option<String>> {
-        let response = serde_json::to_string(reply)?;
-        ensure!(
-            response.len() <= 2 * 1024 * 1024,
-            "model response too large"
-        );
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let found:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM model_calls WHERE id=?1 AND agent_id=?2 AND kind='agent' AND status='started')",params![call,agent],|r|r.get(0))?;
-        ensure!(found, "agent model call is not in progress");
-        tx.execute(
-            "UPDATE model_calls SET status='completed',response=?2 WHERE id=?1",
-            params![call, response],
-        )?;
-        let changed = tx.execute(
-            "UPDATE agents SET state='ready' WHERE id=?1 AND state='running'",
-            [agent],
-        )?;
-        ensure!(changed == 1, "agent is not running");
-        event(
-            &tx,
-            agent,
-            "model_call_completed",
-            json!({"call_id":call,"model":reply.model,"usage":reply.usage}),
-        )?;
+        let tx = self.record_agent_reply(agent, call, reply)?;
         let mut action_id = None;
         if reply.tool_calls.len() == 1 && reply.finish_reason.as_deref() != Some("length") {
             let tool = &reply.tool_calls[0];
@@ -1064,6 +1042,40 @@ impl Store {
         }
         tx.commit()?;
         Ok(action_id)
+    }
+
+    pub(crate) fn record_agent_reply(
+        &mut self,
+        agent: &str,
+        call: &str,
+        reply: &ModelReply,
+    ) -> Result<rusqlite::Transaction<'_>> {
+        let response = serde_json::to_string(reply)?;
+        ensure!(
+            response.len() <= 2 * 1024 * 1024,
+            "model response too large"
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM model_calls WHERE id=?1 AND agent_id=?2 AND kind='agent' AND status='started')",params![call,agent],|r|r.get(0))?;
+        ensure!(found, "agent model call is not in progress");
+        tx.execute(
+            "UPDATE model_calls SET status='completed',response=?2 WHERE id=?1",
+            params![call, response],
+        )?;
+        let changed = tx.execute(
+            "UPDATE agents SET state='ready' WHERE id=?1 AND state='running'",
+            [agent],
+        )?;
+        ensure!(changed == 1, "agent is not running");
+        event(
+            &tx,
+            agent,
+            "model_call_completed",
+            json!({"call_id":call,"model":reply.model,"usage":reply.usage}),
+        )?;
+        Ok(tx)
     }
 
     /// A human accepts the exact final response, not an arbitrary review state.

@@ -4,6 +4,8 @@ pub mod capability;
 pub mod claux_gate;
 #[cfg(unix)]
 pub mod claux_ipc;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod coordination;
 pub mod eval;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod managed_worker;
