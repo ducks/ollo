@@ -130,3 +130,39 @@ The expected failure list in tests/recovery_task.json is used only for scoring.
 Approve or deny each repair action by hash. Inspect recovery.passed in
 report.json separately from objective_completed. A first-pass solution
 cannot demonstrate recovery.
+
+## Unattended recovery
+
+To authorize one complete trial, use the same live configuration and a fresh
+directory. This can spend up to eight provider calls. Set OLLO_EVAL_MAX_CALLS
+to lower the limit.
+
+```sh
+python3 -B tests/coordination_eval.py target/recovery-auto --live ceil_half --seeded --unattended
+```
+
+The harness acts as the approver for this fixture only. It submits each
+exact hash through the ordinary approval API with a five-minute expiry.
+The four fixed actions must produce the expected failed example. The
+remaining four approvals cover one sandboxed Claux worker with the original
+limits, a single arithmetic expression in the second disposable checkout,
+the pinned offline Cargo test and creation of feature/ceil_half in the
+fixture repository. The harness reconstructs the proposed source hash
+independently and checks all six results against the recorded verification
+before approving promotion. The expression filter limits the edit shape.
+It cannot prove correctness beyond the tests.
+
+The policy cannot approve another tool, grant, merge, push or resume.
+It relies on the operator's trusted binaries, provider configuration and
+private trial directory. It records decisions in policy-decisions.json.
+A rejected proposal produces policy-stop.json and a denial. Journal
+inconsistency aborts before approval. The process exits nonzero unless the
+recovery score passes. Inspect report.json and the fixture branch before
+using the result elsewhere.
+
+Replay an existing successful trial and exercise altered requests offline
+with the following command.
+
+```sh
+OLLO_RECOVERY_REPLAY=target/recovery-auto python3 -B -m unittest discover -s tests -p 'test_recovery*.py' -v
+```

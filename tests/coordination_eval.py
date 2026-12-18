@@ -13,6 +13,7 @@ import time
 
 sys.dont_write_bytecode = True
 from self_host_demo import confirm, digest, require, write_json, SOURCE
+from recovery_policy import check_action
 
 TASKS = json.loads(Path(__file__).with_name('coordination_tasks.json').read_text())
 RECOVERY = json.loads(Path(__file__).with_name('recovery_task.json').read_text())
@@ -151,7 +152,7 @@ def check_setup(row, spec, step):
             require(args['spec'] == dict(spec['verification'], files=files), 'unexpected test inputs')
 
 
-def run(root, task, endpoint, live, server=None, resume=False, seeded=False):
+def run(root, task, endpoint, live, server=None, resume=False, seeded=False, unattended=False):
     started = time.monotonic()
     fault = ('supplied_candidate' if 'candidate' in task else 'none') if live else task['fault']
     model = os.environ['OLLO_EVAL_MODEL'] if live else 'scripted-fixture'
@@ -159,7 +160,10 @@ def run(root, task, endpoint, live, server=None, resume=False, seeded=False):
     if live and (env := os.environ.get('OLLO_EVAL_CREDENTIAL_ENV')):
         require(os.environ.get(env), 'missing provider credential')
         auth = ['--credential-env', env]
-    budget = int(os.environ.get('OLLO_EVAL_MAX_CALLS', '12')) if live else 12
+    budget = int(os.environ.get('OLLO_EVAL_MAX_CALLS', '8' if unattended else '12')) if live else 12
+    if unattended:
+        require(live and seeded and not resume and task == RECOVERY and budget <= 8,
+                'unattended requires a fresh seeded recovery trial with at most eight calls')
     require(1 <= budget <= 12, 'trial budget must be 1..12')
     if resume:
         require(live, 'resume is live only')
@@ -196,13 +200,27 @@ def run(root, task, endpoint, live, server=None, resume=False, seeded=False):
         if row['tool'] in ('worker.patch_apply', 'worker.patch_verify', 'worker.patch_promote'):
             worker = next(a for a in reversed(cli('actions', agent)) if a['tool'] == 'claux.worker')
             details['untrusted_patch'] = cli('observe', 'worker-review', agent, worker['id'])['proposal']['content']
-        if seeded and not resume and len(decisions) < 4:
+        if unattended:
+            actions = cli('actions', agent)
+            require(actions[-1] == row and [a['action_hash'] for a in actions[:-1]]
+                    == [d['hash'] for d in decisions], 'journal changed')
+            try:
+                if len(decisions) < 4:
+                    check_setup(row, spec, len(decisions))
+                check_action(row, actions[:-1], spec, task, details.get('untrusted_patch'))
+                allow = True
+            except (RuntimeError, KeyError, ValueError, TypeError, IndexError) as error:
+                write_json(root / 'policy-stop.json', dict(id=row['id'], reason=str(error)))
+                allow = False
+        elif seeded and not resume and len(decisions) < 4:
             check_setup(row, spec, len(decisions))
             details['setup'] = True
             allow = True
         else:
             allow = confirm(row, details) if live else fault != 'denial'
         decisions.append(dict(id=row['id'], hash=row['action_hash'], tool=row['tool'], allowed=allow))
+        if unattended:
+            write_json(root / 'policy-decisions.json', decisions)
         if fault == 'drift' and row['tool'] == 'worker.patch_apply':
             (root / 'work' / TARGET).write_text('changed after proposal\n')
         args = ['--expires-at', str(int(time.time()) + 300)] if allow else []
@@ -222,7 +240,7 @@ def run(root, task, endpoint, live, server=None, resume=False, seeded=False):
     else:
         require(not git(repo, 'branch', '--list', spec['branch']), 'unexpected branch')
     report.update(task=task['name'], fault=fault, model=model, decisions=decisions,
-                  resumed=resume, duration_seconds=round(time.monotonic() - started, 3))
+                  resumed=resume, unattended=unattended, duration_seconds=round(time.monotonic() - started, 3))
     if 'candidate' in task:
         report['recovery'] = recovery_evidence(task, report, cli('actions', agent), cli('logs', agent))
     write_json(root / 'report.json', report)
@@ -369,8 +387,11 @@ def main():
     parser.add_argument('directory', type=Path)
     parser.add_argument('--live', choices=[task['name'] for task in [*TASKS, RECOVERY]])
     parser.add_argument('--seeded', action='store_true', help='Approve the four fixed setup actions for ceil_half')
+    parser.add_argument('--unattended', action='store_true', help='Auto-approve the bounded seeded recovery cycle')
     parser.add_argument('--resume', action='store_true', help='Continue the same live trial from its journal')
     args = parser.parse_args()
+    if args.unattended and (not args.seeded or args.resume):
+        parser.error('--unattended requires --seeded and a fresh directory')
     if args.seeded and args.live != RECOVERY['name']:
         parser.error('--seeded requires --live ceil_half')
     if args.resume and not args.live:
@@ -380,8 +401,11 @@ def main():
         root.mkdir(mode=0o700, exist_ok=False)
     if args.live:
         task = next(t for t in [*TASKS, RECOVERY] if t['name'] == args.live)
-        result = run(root, task, os.environ['OLLO_EVAL_ENDPOINT'], True, resume=args.resume, seeded=args.seeded)
+        result = run(root, task, os.environ['OLLO_EVAL_ENDPOINT'], True, resume=args.resume,
+                     seeded=args.seeded, unattended=args.unattended)
         print(json.dumps(result, indent=2))
+        if args.unattended and not result['recovery']['passed']:
+            sys.exit(1)
     else:
         suite(root)
 

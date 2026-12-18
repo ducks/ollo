@@ -90,3 +90,19 @@ feature/ceil_half. Its main branch stayed unchanged.
 This demonstrates supervised recovery from a supplied defect on one small
 task. The experiment did not measure how often the model can recover from
 its own mistakes or handle failures across multiple files.
+
+## Unattended recovery
+
+A fresh seeded trial using Claux and particle-ai/particle-1 through OpenRouter
+completed with all eight approvals issued by the harness. It used six of
+eight available calls and reported 15,407 tokens. Total cost was unavailable.
+There were no manual decisions during the run, interventions or denials.
+
+The supplied edit failed example 5. Ollo requested one repair and the worker
+returned `x / 2 + x % 2`. All six examples passed in the second checkout.
+The fixture review branch feature/ceil_half recorded cc3cbdb on base 96e927a.
+The harness verified the commit parent, changed path, file digest and clean
+baseline. The approval policy accepted a class of arithmetic edits without
+specifying a solution. This single run covers only the seeded fixture and
+its local review branch. Merges, pushes and new grants remain outside the
+policy.
