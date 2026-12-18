@@ -106,3 +106,37 @@ baseline. The approval policy accepted a class of arithmetic edits without
 specifying a solution. This single run covers only the seeded fixture and
 its local review branch. Merges, pushes and new grants remain outside the
 policy.
+
+## Weight-space programming trial
+
+Claux and particle-ai/particle-1 through OpenRouter produced the following
+Rust function on the first attempt. The disposable fixture recorded commit
+48c2f62. Ollo issued five policy approvals and used six calls with 12,847
+reported tokens. No human intervention or gradient training occurred.
+
+```rust
+pub fn weights(lo: i64, hi: i64) -> [i64; 7] {
+    [-1, lo, 1, -hi, 9, 9, -1]
+}
+```
+
+The fixed network computes 9 × max(0, lo − x) + 9 × max(0, x − hi) − 1.
+For integer values in the inclusive interval both hidden outputs are zero.
+Outside, at least one is at least one, so the score is positive. The
+experiment uses bounded integers. Negating the minimum i64 would overflow.
+
+All seven sandbox tests passed. The independent evaluator covered every
+interval with endpoints from −16 to 16 and every input from −20 to 20.
+The two frozen comparisons were added after the trial.
+
+| Weight source | Correct out of 23,001 |
+| --- | ---: |
+| All zeros | 6,545 |
+| Frozen at timer bounds [1, 604800] | 11,492 |
+| Frozen at [−5, 8] | 16,176 |
+| Generated for each interval | 23,001 |
+
+This demonstrates parameter synthesis for a specified network and rule.
+The interval changes between tasks. A directly coded range check would
+also solve this problem. The trial does not establish that a language
+model can improve its own parameters or learn a rule from examples.

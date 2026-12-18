@@ -57,7 +57,16 @@ def check_action(row, history, spec, task, patch):
                 and check['base_action_id'] == history[0]['id']
                 and check['action_id'] == previous['id'] and check['action_hash'] == previous['action_hash']
                 and check['result_sha256'] == expected, 'unexpected edit')
-    elif step in (3, 6):
+    else:
+        check_verification_or_promotion(row, history, spec, task)
+
+
+def check_verification_or_promotion(row, history, spec, task):
+    args = row['args']
+    previous = history[-1]
+    target = spec['target']
+    base = spec['verification']['files'][target]
+    if row['tool'] == 'worker.patch_verify':
         applied = previous['args']
         result = applied['check']['result_sha256']
         files = dict(spec['verification']['files'])
@@ -68,6 +77,7 @@ def check_action(row, history, spec, task, patch):
                              target=target, result_sha256=result, spec=dict(spec['verification'], files=files),
                              cgroup_parent=spec['verification']['cgroup_parent']), 'unexpected test request')
     else:
+        require(row['tool'] == 'worker.patch_promote', 'unexpected tool')
         result = json.loads(previous['outcome'])
         require(args['repo'] == spec['repo'] and args['base'] == spec['base']
                 and args['branch'] == spec['branch'] == 'feature/' + task['name']

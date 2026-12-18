@@ -166,3 +166,43 @@ with the following command.
 ```sh
 OLLO_RECOVERY_REPLAY=target/recovery-auto python3 -B -m unittest discover -s tests -p 'test_recovery*.py' -v
 ```
+
+## Weight-space programming
+
+Use the live provider and delegated scope settings above. This command
+authorizes one worker and at most eight paid model calls in a new fixture.
+
+```sh
+python3 -B tests/coordination_eval.py target/wsp-trial --live weights --unattended
+```
+
+The task is to generate seven integer weights for a two-unit ReLU network
+that detects values outside an inclusive range. The generator gets the
+bounds, never the value being classified. Only one Rust array literal can
+change. Entries are signed single digits or signed references to either
+bound. The harness reconstructs the full edited source and checks the hash
+before allowing application. The worker has no workspace read access.
+The model receives the network equation and specification. Both test sets
+are withheld from the prompts.
+
+The sandbox runs seven Rust tests, including timer seconds and idle
+microseconds. Before local promotion, Python independently interprets the
+restricted terms over 561 intervals and 41 integers per interval. No model
+output is evaluated as Python. The approval policy requires perfect scores
+and the same verified bytes on the local fixture branch feature/weights.
+The report includes the generated terms and their numeric timer instance.
+No Ollo scheduling decisions or hosted model parameters change.
+
+To replay the scoring comparison without provider calls, run from the repository root.
+
+```sh
+PYTHONPATH=tests python3 -B - <<'PY'
+import json, wsp
+with open('target/wsp-trial/report.json') as report:
+    result = json.load(report)['wsp']
+assert wsp.evaluate(result['terms']) == result
+for bounds in (None, (1, 604800), (-5, 8)):
+    score = wsp.evaluate(result['terms'], freeze_at=bounds)
+    print(bounds, score['correct'], score['total'])
+PY
+```

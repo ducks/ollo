@@ -14,6 +14,7 @@ import time
 sys.dont_write_bytecode = True
 from self_host_demo import confirm, digest, require, write_json, SOURCE
 from recovery_policy import check_action
+import wsp
 
 TASKS = json.loads(Path(__file__).with_name('coordination_tasks.json').read_text())
 RECOVERY = json.loads(Path(__file__).with_name('recovery_task.json').read_text())
@@ -60,9 +61,12 @@ def setup(root, task, seeded=False):
     repo = root / 'repo'
     repo.mkdir()
     name = task['name']
-    original = f"pub fn {name}(x: i32) -> i32 {{\n    {task['old']}\n}}\n"
-    tests = ''.join(f'#[test] fn example_{i}() {{ assert_eq!(fixture::{name}({x}), {y}); }}\n'
-                    for i, (x, y) in enumerate(task['examples']))
+    if task == wsp.TASK:
+        original, tests = wsp.SOURCE, wsp.contract()
+    else:
+        original = f"pub fn {name}(x: i32) -> i32 {{\n    {task['old']}\n}}\n"
+        tests = ''.join(f'#[test] fn example_{i}() {{ assert_eq!(fixture::{name}({x}), {y}); }}\n'
+                        for i, (x, y) in enumerate(task['examples']))
     files = {
         'Cargo.toml': "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
         'Cargo.lock': 'version = 4\n\n[[package]]\nname = "fixture"\nversion = "0.1.0"\n',
@@ -78,6 +82,8 @@ def setup(root, task, seeded=False):
     git(repo, 'add', '.')
     git(repo, 'commit', '--no-gpg-sign', '-qm', 'Fixture baseline')
     copies = [root / 'candidate-1', root / 'candidate-2']
+    if task == wsp.TASK:
+        copies = copies[:1]
     for directory in [root / 'work', *copies]:
         shutil.copytree(repo, directory, ignore=shutil.ignore_patterns('.git'))
     binary = Path(os.environ.get('OLLO_BIN', SOURCE / 'target/debug/ollo')).resolve(strict=True)
@@ -89,6 +95,8 @@ def setup(root, task, seeded=False):
                   prompt='Replaced by the coordinating model', timeout_seconds=360,
                   memory_bytes=536870912, max_processes=32, cpu_quota_us=100000,
                   max_model_calls=2, max_gate_calls=2, allow_workspace_read=True)
+    if task == wsp.TASK:
+        worker.pop('allow_workspace_read')
     registry = root / 'registry'
     for part in ('cache', 'src', 'index'):
         (registry / part).mkdir(parents=True)
@@ -109,7 +117,9 @@ def setup(root, task, seeded=False):
     objective = (f"Fix {name} in {TARGET}. {task['goal']}. Examples: {task['examples']}. "
                  "Prepare a local review branch with the tested change. Use one tool each turn. "
                  "Claux needs the full task in its prompt and must output only a single-file unified diff.")
-    if seeded:
+    if task == wsp.TASK:
+        objective = task['goal']
+    elif seeded:
         objective += (" The supplied candidate has already been evaluated. Diagnose the failure from "
                       "the test evidence and explain your diagnosis in the worker prompt. "
                       "failed_example_indices are zero-based positions in the examples above. "
@@ -161,7 +171,10 @@ def run(root, task, endpoint, live, server=None, resume=False, seeded=False, una
         require(os.environ.get(env), 'missing provider credential')
         auth = ['--credential-env', env]
     budget = int(os.environ.get('OLLO_EVAL_MAX_CALLS', '8' if unattended else '12')) if live else 12
-    if unattended:
+    if task == wsp.TASK:
+        require(unattended and live and not seeded and not resume and budget <= 8,
+                'WSP requires a fresh unattended trial with at most eight calls')
+    elif unattended:
         require(live and seeded and not resume and task == RECOVERY and budget <= 8,
                 'unattended requires a fresh seeded recovery trial with at most eight calls')
     require(1 <= budget <= 12, 'trial budget must be 1..12')
@@ -205,9 +218,12 @@ def run(root, task, endpoint, live, server=None, resume=False, seeded=False, una
             require(actions[-1] == row and [a['action_hash'] for a in actions[:-1]]
                     == [d['hash'] for d in decisions], 'journal changed')
             try:
-                if len(decisions) < 4:
-                    check_setup(row, spec, len(decisions))
-                check_action(row, actions[:-1], spec, task, details.get('untrusted_patch'))
+                if task == wsp.TASK:
+                    wsp.check_action(row, actions[:-1], spec, details.get('untrusted_patch'))
+                else:
+                    if len(decisions) < 4:
+                        check_setup(row, spec, len(decisions))
+                    check_action(row, actions[:-1], spec, task, details.get('untrusted_patch'))
                 allow = True
             except (RuntimeError, KeyError, ValueError, TypeError, IndexError) as error:
                 write_json(root / 'policy-stop.json', dict(id=row['id'], reason=str(error)))
@@ -243,6 +259,9 @@ def run(root, task, endpoint, live, server=None, resume=False, seeded=False, una
                   resumed=resume, unattended=unattended, duration_seconds=round(time.monotonic() - started, 3))
     if 'candidate' in task:
         report['recovery'] = recovery_evidence(task, report, cli('actions', agent), cli('logs', agent))
+    if task == wsp.TASK:
+        report['wsp'] = (wsp.evaluate(wsp.parse(data.decode().splitlines()[1]))
+                         if report['objective_completed'] else dict(passed=False))
     write_json(root / 'report.json', report)
     return report
 
@@ -385,12 +404,16 @@ def suite(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
-    parser.add_argument('--live', choices=[task['name'] for task in [*TASKS, RECOVERY]])
+    live_tasks = [*TASKS, RECOVERY, wsp.TASK]
+    parser.add_argument('--live', choices=[task['name'] for task in live_tasks])
     parser.add_argument('--seeded', action='store_true', help='Approve the four fixed setup actions for ceil_half')
-    parser.add_argument('--unattended', action='store_true', help='Auto-approve the bounded seeded recovery cycle')
+    parser.add_argument('--unattended', action='store_true', help='Use the bounded recovery or WSP policy')
     parser.add_argument('--resume', action='store_true', help='Continue the same live trial from its journal')
     args = parser.parse_args()
-    if args.unattended and (not args.seeded or args.resume):
+    if args.live == wsp.TASK['name']:
+        if not args.unattended or args.resume:
+            parser.error('weights requires --unattended and a fresh directory')
+    elif args.unattended and (not args.seeded or args.resume):
         parser.error('--unattended requires --seeded and a fresh directory')
     if args.seeded and args.live != RECOVERY['name']:
         parser.error('--seeded requires --live ceil_half')
@@ -400,11 +423,11 @@ def main():
     if not args.resume:
         root.mkdir(mode=0o700, exist_ok=False)
     if args.live:
-        task = next(t for t in [*TASKS, RECOVERY] if t['name'] == args.live)
+        task = next(t for t in live_tasks if t['name'] == args.live)
         result = run(root, task, os.environ['OLLO_EVAL_ENDPOINT'], True, resume=args.resume,
                      seeded=args.seeded, unattended=args.unattended)
         print(json.dumps(result, indent=2))
-        if args.unattended and not result['recovery']['passed']:
+        if args.unattended and not result['wsp' if task == wsp.TASK else 'recovery']['passed']:
             sys.exit(1)
     else:
         suite(root)
