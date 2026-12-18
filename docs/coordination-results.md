@@ -61,4 +61,32 @@ unavailable because the bridge retained token counts without worker costs.
 These trials demonstrate one bounded success and one safe stop. They do
 not establish a general success rate. The runtime constrains available
 choices, especially after application. The two repair cases used scripted
-responses. Testing live repair on more complex objectives remains open.
+responses.
+
+## Live recovery on ceil_half
+
+Both trials used Claux and particle-ai/particle-1 through OpenRouter.
+Together they used 10 of 12 authorized calls. Worker cost was unavailable.
+
+| Trial | Calls | Reported tokens | Approvals | Result |
+| --- | ---: | ---: | ---: | --- |
+| Model chooses setup | 4 | 11,931 | 2 | Worker stopped before testing |
+| Fixed setup | 6 | 15,402 | 8 | One repair, six passing examples, review branch created |
+
+The first coordinator anticipated overflow and delegated testing and repair
+in one turn. The read-only worker tried Bash twice. Both attempts were denied.
+No candidate was applied. For the second trial we clarified the worker's
+limits and fixed the first four actions so the sandbox would run the supplied
+candidate. The harness approved those actions under operator authorization.
+
+The expression `(x + 1) / 2` failed example 5 with Cargo exit code 101.
+The coordinator mapped that index to 2147483647, inferred overflow in the
+addition and instructed Claux to use `x / 2 + x % 2`. The operator approved
+the worker, edit and tests, and authorized promotion conditional on all six
+passing for the same bytes in the fixture. No human supplied the diagnosis
+or fix. A fresh checkout passed and the fixture repo recorded da6e2a8 on
+feature/ceil_half. Its main branch stayed unchanged.
+
+This demonstrates supervised recovery from a supplied defect on one small
+task. The experiment did not measure how often the model can recover from
+its own mistakes or handle failures across multiple files.

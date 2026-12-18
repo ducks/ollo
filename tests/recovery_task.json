@@ -1,0 +1,8 @@
+{
+  "name": "ceil_half",
+  "goal": "Return the ceiling of x divided by two for every nonnegative i32",
+  "old": "x / 2",
+  "candidate": "(x + 1) / 2",
+  "expected_failures": [5],
+  "examples": [[0, 0], [1, 1], [8, 4], [13, 7], [2147483646, 1073741823], [2147483647, 1073741824]]
+}

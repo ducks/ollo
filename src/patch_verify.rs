@@ -480,7 +480,22 @@ fn summarize(code: Option<i32>, out: &[u8], err: &[u8]) -> Value {
     } else {
         "inconclusive"
     };
-    json!({"status":status,"exit_code":code,
+    // Only expose bounded numeric fixture IDs, never untrusted test names or panic text.
+    let failed_examples: Vec<u16> = if status == "failed" {
+        text.lines()
+            .filter_map(|line| {
+                let id = line
+                    .strip_prefix("test example_")?
+                    .strip_suffix(" ... FAILED")?;
+                let index = id.parse::<u16>().ok()?;
+                (index.to_string() == id).then_some(index)
+            })
+            .take(16)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    json!({"status":status,"exit_code":code,"failed_example_indices":failed_examples,
         "tests_passed":if ok {Some(passed)}else{None},"stdout_sha256":hash(out),"stderr_sha256":hash(err),
         "source":"runtime","worker_verified":false})
 }
@@ -488,6 +503,18 @@ fn summarize(code: Option<i32>, out: &[u8], err: &[u8]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_numeric_failed_examples_reach_the_coordinator() {
+        let text=b"test example_5 ... FAILED\ntest example_untrusted ... FAILED\ntest example_100000 ... FAILED\ntest result: FAILED. 0 passed; 3 failed;\n";
+        let report = summarize(Some(101), text, b"private");
+        assert_eq!(report["failed_example_indices"], json!([5]));
+        assert!(!report.to_string().contains("untrusted"));
+        assert!(summarize(Some(0), text, b"")["failed_example_indices"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn requires_one_consistent_nonempty_success() {
         let good="test example ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";

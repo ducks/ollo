@@ -105,4 +105,28 @@ proposals. Usage and costs are null if any call lacks that field. Scripted
 success exercises orchestration and policy only. A verified branch covers
 the selected manifest and test target only. Inspect the diff before accepting it.
 
-See docs/coordination-results.md for the first ten scripted scenarios and both live trials.
+See docs/coordination-results.md for the scripted scenarios and live trials.
+
+## Controlled recovery
+
+With the live provider and delegated scope configured as above, use a new
+directory for each trial. The following command authorizes four setup actions
+and can spend provider credits.
+
+```sh
+python3 -B tests/coordination_eval.py target/recovery-trial --live ceil_half --seeded
+```
+
+The runtime journals the fixed read, Claux proposal, application and test as
+initial_candidate_proposed. The harness checks each request and submits an
+exact approval hash. It pins the flawed file digest before application and
+verification. A different candidate or an unexpected pass stops the trial.
+Resuming with --resume requires manual decisions for any remaining setup.
+Omit --seeded to let the coordinator choose the initial actions as well.
+
+After failure the live coordinator sees the original file, candidate and
+structured test evidence including up to 16 zero-based example indices.
+The expected failure list in tests/recovery_task.json is used only for scoring.
+Approve or deny each repair action by hash. Inspect recovery.passed in
+report.json separately from objective_completed. A first-pass solution
+cannot demonstrate recovery.

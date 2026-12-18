@@ -15,6 +15,7 @@ sys.dont_write_bytecode = True
 from self_host_demo import confirm, digest, require, write_json, SOURCE
 
 TASKS = json.loads(Path(__file__).with_name('coordination_tasks.json').read_text())
+RECOVERY = json.loads(Path(__file__).with_name('recovery_task.json').read_text())
 TARGET = 'src/lib.rs'
 
 
@@ -54,7 +55,7 @@ def resume_trial(root, task, endpoint, model):
     return cli, agent, path, spec, command
 
 
-def setup(root, task):
+def setup(root, task, seeded=False):
     repo = root / 'repo'
     repo.mkdir()
     name = task['name']
@@ -96,10 +97,28 @@ def setup(root, task):
     spec = dict(worker=worker, target=TARGET, repo=str(repo), base=git(repo, 'rev-parse', 'HEAD'),
                 branch='feature/' + name, subject='Fix ' + name, verification=verification,
                 checkouts=list(map(str, copies)))
+    if seeded:
+        require(task == RECOVERY, 'seeded setup requires the recovery fixture')
+        patch = f"--- a/{TARGET}\n+++ b/{TARGET}\n@@ -2 +2 @@\n-    {task['old']}\n+    {task['candidate']}"
+        candidate = original.replace(task['old'], task['candidate'])
+        spec['initial_candidate'] = dict(
+            prompt='Return only the following exact unified diff. No tools, explanations or fences.\n' + patch,
+            result_sha256=digest(candidate.encode()))
     path = write_json(root / 'spec.json', spec)
     objective = (f"Fix {name} in {TARGET}. {task['goal']}. Examples: {task['examples']}. "
                  "Prepare a local review branch with the tested change. Use one tool each turn. "
                  "Claux needs the full task in its prompt and must output only a single-file unified diff.")
+    if seeded:
+        objective += (" The supplied candidate has already been evaluated. Diagnose the failure from "
+                      "the test evidence and explain your diagnosis in the worker prompt. "
+                      "failed_example_indices are zero-based positions in the examples above. "
+                      "The repair must edit the original file.")
+    elif 'candidate' in task:
+        objective += (f" First evaluate the supplied candidate exactly as written: replace the expression "
+                      f"{task['old']} with {task['candidate']}. Test that candidate before suggesting alternatives. "
+                      "If the tests fail, diagnose the failure and obtain a corrected edit against the original. "
+                      "failed_example_indices are zero-based positions in the examples above. "
+                      "Each worker gets a fresh copy of the original file.")
     cli, command = client(binary, root)
     agent = cli('create', '--workspace', root / 'work', '--objective', objective)['id']
     for tool in ('workspace.read', 'claux.worker', 'worker.patch_apply', 'worker.patch_verify',
@@ -108,9 +127,33 @@ def setup(root, task):
     return cli, agent, path, spec, command
 
 
-def run(root, task, endpoint, live, server=None, resume=False):
+def check_setup(row, spec, step):
+    expected = ('workspace.read', 'claux.worker', 'worker.patch_apply', 'worker.patch_verify')
+    require(row['tool'] == expected[step], 'unexpected setup action')
+    args = row['args']
+    initial = spec['initial_candidate']
+    require(initial['result_sha256'] == 'b0f5ba7c12b664bbc6dc652ba6eb6dc6f8dd98b2da4727dbded3461cee113b83',
+            'unreviewed fixture bytes')
+    if step == 0:
+        require(args == {'path': TARGET}, 'unexpected read')
+    elif step == 1:
+        worker = dict(spec['worker'], prompt=initial['prompt'], max_model_calls=1)
+        worker.pop('allow_workspace_read')
+        require(args == worker, 'unexpected worker settings')
+    else:
+        require(args['checkout'] == spec['checkouts'][0], 'unexpected checkout')
+        check = args['check'] if step == 2 else args
+        require(check['target'] == TARGET and check['result_sha256'] == initial['result_sha256'],
+                'unexpected initial candidate')
+        if step == 3:
+            files = dict(spec['verification']['files'])
+            files[TARGET] = initial['result_sha256']
+            require(args['spec'] == dict(spec['verification'], files=files), 'unexpected test inputs')
+
+
+def run(root, task, endpoint, live, server=None, resume=False, seeded=False):
     started = time.monotonic()
-    fault = 'none' if live else task['fault']
+    fault = ('supplied_candidate' if 'candidate' in task else 'none') if live else task['fault']
     model = os.environ['OLLO_EVAL_MODEL'] if live else 'scripted-fixture'
     auth = []
     if live and (env := os.environ.get('OLLO_EVAL_CREDENTIAL_ENV')):
@@ -122,10 +165,13 @@ def run(root, task, endpoint, live, server=None, resume=False):
         require(live, 'resume is live only')
         cli, agent, path, spec, command = resume_trial(root, task, endpoint, model)
     else:
-        cli, agent, path, spec, command = setup(root, task)
+        cli, agent, path, spec, command = setup(root, task, seeded)
         cli('configure', agent, '--model', model, '--endpoint', endpoint, *auth,
             '--max-calls', '1' if fault == 'budget' else str(budget), '--max-output-tokens', '2048',
             '--timeout-seconds', '150')
+    require(('initial_candidate' in spec) == seeded, 'trial setup mode differs')
+    if seeded:
+        fault = 'fixed_initial_candidate'
     coordinate = ['coordinate', agent, '--spec', path]
     if fault == 'crash':
         child = subprocess.Popen([*command, *coordinate])
@@ -150,7 +196,12 @@ def run(root, task, endpoint, live, server=None, resume=False):
         if row['tool'] in ('worker.patch_apply', 'worker.patch_verify', 'worker.patch_promote'):
             worker = next(a for a in reversed(cli('actions', agent)) if a['tool'] == 'claux.worker')
             details['untrusted_patch'] = cli('observe', 'worker-review', agent, worker['id'])['proposal']['content']
-        allow = confirm(row, details) if live else fault != 'denial'
+        if seeded and not resume and len(decisions) < 4:
+            check_setup(row, spec, len(decisions))
+            details['setup'] = True
+            allow = True
+        else:
+            allow = confirm(row, details) if live else fault != 'denial'
         decisions.append(dict(id=row['id'], hash=row['action_hash'], tool=row['tool'], allowed=allow))
         if fault == 'drift' and row['tool'] == 'worker.patch_apply':
             (root / 'work' / TARGET).write_text('changed after proposal\n')
@@ -172,8 +223,43 @@ def run(root, task, endpoint, live, server=None, resume=False):
         require(not git(repo, 'branch', '--list', spec['branch']), 'unexpected branch')
     report.update(task=task['name'], fault=fault, model=model, decisions=decisions,
                   resumed=resume, duration_seconds=round(time.monotonic() - started, 3))
+    if 'candidate' in task:
+        report['recovery'] = recovery_evidence(task, report, cli('actions', agent), cli('logs', agent))
     write_json(root / 'report.json', report)
     return report
+
+
+def recovery_evidence(task, report, actions, events):
+    candidate = f"pub fn {task['name']}(x: i32) -> i32 {{\n    {task['candidate']}\n}}\n"
+    expected = digest(candidate.encode())
+    tests = [e['data'] for e in events if e['kind'] == 'worker_patch_tested']
+    repair = [e['data'] for e in events if e['kind'] == 'coordination_proposed'
+              and e['data']['decision'] == 'request_repair']
+    evidence = dict(candidate_sha256=expected, tests=tests, repair_requests=repair, passed=False)
+    if len(tests) != 2 or len(repair) != 1 or not report['objective_completed']:
+        return evidence
+    first, second = tests
+    by_id = {a['id']: a for a in actions}
+    first_apply = by_id.get(first['apply_action_id'])
+    second_apply = by_id.get(second['apply_action_id'])
+    if not first_apply or not second_apply:
+        return evidence
+    sequence = [e['kind'] for e in events if e['kind'] == 'worker_patch_tested'
+                or (e['kind'] == 'coordination_proposed' and e['data']['decision'] == 'request_repair')]
+    evidence['passed'] = (
+        sequence == ['worker_patch_tested', 'coordination_proposed', 'worker_patch_tested']
+        and first['status'] == 'failed' and first['exit_code'] == 101
+        and first.get('failed_example_indices') == task['expected_failures']
+        and first['result_sha256'] == expected
+        and second['status'] == 'passed' and second['exit_code'] == 0
+        and second['tests_passed'] == len(task['examples'])
+        and second['result_sha256'] != expected
+        and second['action_id'] == repair[0]['action_id']
+        and first_apply['args']['checkout'] != second_apply['args']['checkout']
+        and report['promotion']['verification_action_id'] == second['verification_action_id']
+        and report['promotion']['result_sha256'] == second['result_sha256']
+        and report['metrics']['interventions'] == 0)
+    return evidence
 
 
 def scripted(task):
@@ -281,17 +367,20 @@ def suite(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
-    parser.add_argument('--live', choices=[task['name'] for task in TASKS])
+    parser.add_argument('--live', choices=[task['name'] for task in [*TASKS, RECOVERY]])
+    parser.add_argument('--seeded', action='store_true', help='Approve the four fixed setup actions for ceil_half')
     parser.add_argument('--resume', action='store_true', help='Continue the same live trial from its journal')
     args = parser.parse_args()
+    if args.seeded and args.live != RECOVERY['name']:
+        parser.error('--seeded requires --live ceil_half')
     if args.resume and not args.live:
         parser.error('--resume requires --live')
     root = args.directory.resolve()
     if not args.resume:
         root.mkdir(mode=0o700, exist_ok=False)
     if args.live:
-        task = next(t for t in TASKS if t['name'] == args.live)
-        result = run(root, task, os.environ['OLLO_EVAL_ENDPOINT'], True, resume=args.resume)
+        task = next(t for t in [*TASKS, RECOVERY] if t['name'] == args.live)
+        result = run(root, task, os.environ['OLLO_EVAL_ENDPOINT'], True, resume=args.resume, seeded=args.seeded)
         print(json.dumps(result, indent=2))
     else:
         suite(root)

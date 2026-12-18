@@ -69,6 +69,29 @@ fn fixture() -> (tempfile::TempDir, Store, String, Spec) {
 }
 
 #[tokio::test]
+async fn seeded_read_requires_approval_and_pins_the_candidate_without_model_calls() {
+    let (root, mut store, id, mut spec) = fixture();
+    spec.initial_candidate = Some(ollo::coordination::Candidate {
+        prompt: "Return the supplied edit".into(),
+        result_sha256: "a".repeat(64),
+    });
+    let mut model = Decision("request_repair", json!({}), 0);
+    assert!(run(&mut store, &id, &spec, &mut model).await.is_err());
+    spec.checkouts.push(root.path().join("second"));
+    let first = run(&mut store, &id, &spec, &mut model).await.unwrap();
+    assert_eq!(first["reason"], "approval_required");
+    assert_eq!(first["pending"]["tool"], "workspace.read");
+    assert_eq!(first["metrics"]["initial_proposals"], 1);
+    assert_eq!(
+        run(&mut store, &id, &spec, &mut model).await.unwrap(),
+        first
+    );
+    spec.initial_candidate.as_mut().unwrap().result_sha256 = "b".repeat(64);
+    assert!(run(&mut store, &id, &spec, &mut model).await.is_err());
+    assert_eq!(model.2, 0);
+}
+
+#[tokio::test]
 async fn restart_preserves_approval_and_denial_is_terminal() {
     let (root, mut store, id, mut spec) = fixture();
     let mut model = Decision("read_target", json!({}), 0);
