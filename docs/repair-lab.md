@@ -256,3 +256,72 @@ longer deadline nor the zero-budget path was necessary for the observed
 results. This repeat cannot establish a causal improvement. On the ten
 mutually solved pairs, memory used 202,861 tokens versus 133,266 for fresh.
 See docs/paired-timeout-results.csv for individual outcomes.
+
+## Wider networks and memory format
+
+This study asks whether examples or a short diagnostic hint help on
+larger networks. Seed 411 produces two evaluation cases each at widths
+4, 6 and 8 (17, 25 and 33 parameters). Each case has a unique two-edit
+repair given 12 visible rows. The 277 hidden points use the same grid as
+the pilot. The six cases use all six orderings of the three conditions,
+with reversed order within each width. No model training takes place.
+
+* Fresh sees only the task.
+* Examples also sees three verified repairs from the previous benchmark,
+  one at each of widths 1, 2 and 3. These earlier evaluation cases are
+  now practice material for a separate benchmark.
+* Strategy gets a short hand-written rule selected using the same three
+  repairs. For each repair, the harness applies each edit separately and
+  compares the summed output differences with the combined repair on
+  visible inputs. All three repairs showed interaction on at least one
+  row. The selected rule suggests trying edits in the same block first,
+  considering other pairs too, and checking all outputs.
+
+No initial or target function in the new tasks matches an archived function
+on the grid. The rule is a heuristic. Only two of the six new repairs
+actually changed two parameters in the same block.
+
+### Reproduce
+
+The plan and score commands run offline. The live command uses the Claux,
+OpenRouter and delegated scope setup above. Use a fresh destination for
+plan and live. Each of the 18 agents is allowed four calls, with a total
+ceiling of 72. The 300-second deadline and 65,536-token coordinator ceiling
+are unchanged. No trial contributes to another trial's memory.
+
+```sh
+python3 -B tests/complex_study.py plan target/complex-plan
+python3 -B tests/complex_study.py live target/complex-run
+python3 -B tests/complex_study.py score target/complex-run
+```
+
+The frozen examples in tests/complex_memory.json are checked against seed
+410. Supply --history with the original 300-second paired study directory
+to verify them against the saved journals as well. Scoring verifies the
+schedule, memory, worker hashes, objectives, provider limits and available
+test evidence. It requires all 18 reports.
+
+### First live results
+
+Particle-1 through Claux and OpenRouter used 54 calls. All 16 edits that
+reached the sandbox passed both test groups with zero regressions.
+See docs/complex-repair-results.csv for per-run results.
+
+| Condition | Solved | Calls | Tokens on four mutually solved cases |
+| --- | ---: | ---: | ---: |
+| Fresh | 6/6 | 18 | 110,715 |
+| Examples | 6/6 | 18 | 124,041 |
+| Strategy | 4/6 | 18 | 74,743 |
+
+Strategy hit the response limit on w8-e2-003 and a worker timeout on
+w6-e2-003. The latter stopped its group. The one remaining unstarted
+fresh control ran separately against the same plan and executable.
+Neither failed attempt was repeated. One response lacks usage data.
+
+Examples used 194,252 tokens across six successes versus 203,061 for
+fresh, but used fewer tokens on only two cases. On w6-e2-001 strategy
+used 19,803 tokens versus 68,778 for fresh. That one difference exceeds
+the total saving over the four mutually solved cases. Strategy used more
+tokens than fresh on each of the other three. The matched totals exclude
+the failures and do not establish an efficiency advantage. No condition
+improved on the fresh completion rate in this small sample.

@@ -28,10 +28,10 @@ def candidates(base, edits):
                 yield w
 
 
-def generate(seed=410, per_group=40):
+def generate(seed=410, per_group=40, *, widths=(1, 2, 3), edit_counts=(1, 2)):
     rng = random.Random(seed)
     seen = set()
-    for width, edits in itertools.product((1, 2, 3), (1, 2)):
+    for width, edits in itertools.product(widths, edit_counts):
         accepted = 0
         for _ in range(per_group*100):
             target = [rng.choice(DOMAIN) for _ in range(4*width+1)]
@@ -73,7 +73,9 @@ class Trial:
                 "Infer the array yourself. Tell the worker the exact original source and your array. "
                 "Require just a diff with --- a/src/lib.rs then +++ b/src/lib.rs then @@ -2 +2 @@ "
                 "and the removed and added lines with four spaces indentation. No tools or prose.")
-        if memory:
+        if isinstance(memory, str):
+            goal += ' ' + memory
+        elif memory:
             goal += ' Prior practice attempts on different networks: ' + json.dumps(memory)
         self.TASK = dict(name='lab_' + case['id'], goal=goal, examples=['visible','hidden'],
                          max_output_tokens=16384)

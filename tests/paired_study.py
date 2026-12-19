@@ -33,7 +33,7 @@ def execute(root, case, order, memory, request_timeout=300):
     for arm in order:
         folder = root / case['id'] / arm
         folder.mkdir(parents=True, mode=0o700)
-        trial = Trial(case, memory if arm == 'memory' else [])
+        trial = Trial(case, memory[arm] if isinstance(memory, dict) else (memory if arm == 'memory' else []))
         report = run(folder, dict(trial.TASK, request_timeout=request_timeout), os.environ['OLLO_EVAL_ENDPOINT'], True,
                      unattended=True, experiment=trial)
         calls += report['metrics']['model_calls']
@@ -41,6 +41,16 @@ def execute(root, case, order, memory, request_timeout=300):
             raise RuntimeError(f"Worker failed in {folder}. Inspect the journal before spending more calls.")
         print(case['id'], arm, report['reason'], report['metrics']['model_calls'], flush=True)
     return calls
+
+
+def snapshot_claux(root):
+    # Use one executable even if a concurrent build replaces the original.
+    original = Path(os.environ['OLLO_TEST_CLAUX']).resolve(strict=True)
+    snapshot = root / 'claux'
+    shutil.copyfile(original, snapshot)
+    snapshot.chmod(0o500)
+    require(digest(snapshot.read_bytes()) == digest(original.read_bytes()), 'Claux changed during copy')
+    os.environ['OLLO_TEST_CLAUX'] = str(snapshot)
 
 
 def main():
@@ -75,13 +85,7 @@ def main():
         require(os.environ['OLLO_EVAL_MODEL'] == plan['model'], 'wrong model')
         os.environ['OLLO_EVAL_MAX_CALLS'] = str(plan['calls_per_arm'])
         os.environ['OLLO_EVAL_MAX_OUTPUT_TOKENS'] = str(plan['max_output_tokens'])
-        # Use one executable across trials even if a concurrent build replaces the original.
-        original = Path(os.environ['OLLO_TEST_CLAUX']).resolve(strict=True)
-        snapshot = root / 'claux'
-        shutil.copyfile(original, snapshot)
-        snapshot.chmod(0o500)
-        require(digest(snapshot.read_bytes()) == digest(original.read_bytes()), 'Claux changed during copy')
-        os.environ['OLLO_TEST_CLAUX'] = str(snapshot)
+        snapshot_claux(root)
         pair_budget = 2 * plan['calls_per_arm']
         require(args.call_budget >= pair_budget, 'insufficient budget for first pair')
         # Check the first pair before launching the remaining paid work.
