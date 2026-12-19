@@ -60,11 +60,11 @@ def resume_trial(root, task, endpoint, model):
     return cli, agent, path, spec, command
 
 
-def setup(root, task, seeded=False):
+def setup(root, task, seeded=False, experiment=None):
     repo = root / 'repo'
     repo.mkdir()
     name = task['name']
-    experiment = WEIGHT_TRIALS.get(name)
+    experiment = experiment or WEIGHT_TRIALS.get(name)
     if experiment:
         original, tests = experiment.SOURCE, experiment.contract()
     else:
@@ -110,7 +110,7 @@ def setup(root, task, seeded=False):
     spec = dict(worker=worker, target=TARGET, repo=str(repo), base=git(repo, 'rev-parse', 'HEAD'),
                 branch='feature/' + name, subject='Fix ' + name, verification=verification,
                 checkouts=list(map(str, copies)))
-    if task['name'] == weight_repair.TASK['name']:
+    if experiment and experiment is not wsp:
         spec['deterministic_patch_steps'] = True
     if seeded:
         require(task == RECOVERY, 'seeded setup requires the recovery fixture')
@@ -168,8 +168,8 @@ def check_setup(row, spec, step):
             require(args['spec'] == dict(spec['verification'], files=files), 'unexpected test inputs')
 
 
-def run(root, task, endpoint, live, server=None, resume=False, seeded=False, unattended=False):
-    experiment = WEIGHT_TRIALS.get(task['name'])
+def run(root, task, endpoint, live, server=None, resume=False, seeded=False, unattended=False, experiment=None):
+    experiment = experiment or WEIGHT_TRIALS.get(task['name'])
     started = time.monotonic()
     fault = ('supplied_candidate' if 'candidate' in task else 'none') if live else task['fault']
     model = os.environ['OLLO_EVAL_MODEL'] if live else 'scripted-fixture'
@@ -189,7 +189,7 @@ def run(root, task, endpoint, live, server=None, resume=False, seeded=False, una
         require(live, 'resume is live only')
         cli, agent, path, spec, command = resume_trial(root, task, endpoint, model)
     else:
-        cli, agent, path, spec, command = setup(root, task, seeded)
+        cli, agent, path, spec, command = setup(root, task, seeded, experiment)
         output_limit = str(task.get('max_output_tokens', 2048))
         if live:
             output_limit = os.environ.get('OLLO_EVAL_MAX_OUTPUT_TOKENS', output_limit)

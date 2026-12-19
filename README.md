@@ -95,3 +95,7 @@ An operator can promote a passed runtime verification to a new local feature bra
 ## Supervised development coordination
 
 On Linux x86-64, `coordinate AGENT --spec FILE` asks a model to choose a bounded development action, then stops for exact approval. The experiment supports one repair and local review branch creation. See docs/coordination.md for the ten-scenario suite, live Claux and OpenRouter trials, and measurement limits.
+
+## Weight repair experiments
+
+See docs/repair-lab.md for the reproducible benchmark and matched pilot. Earlier experiments and their limitations are recorded in docs/coordination-results.md.
