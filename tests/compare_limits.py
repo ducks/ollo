@@ -6,7 +6,7 @@ from collections import Counter
 from pathlib import Path
 import sqlite3
 
-from self_host_demo import require
+from self_host_demo import digest, require
 from study_results import analyze, ARMS
 
 
@@ -20,12 +20,24 @@ def peak_completion(folder):
     return max((size for size in sizes if size is not None), default=None)
 
 
-def compare(previous, current):
+def claux_digest(root, plan):
+    snapshot = digest((root / 'claux').read_bytes())
+    for pair in plan['pairs']:
+        for arm in ARMS:
+            spec = json.loads((root / pair['case'] / arm / 'spec.json').read_text())
+            require(spec['worker']['claux_sha256'] == snapshot, 'Claux digest differs within study')
+    return snapshot
+
+
+def compare(previous, current, *, require_same_claux=False):
     old, new = analyze(previous), analyze(current)
     before = old['plan']['max_output_tokens']
     after = new['plan']['max_output_tokens']
     require(before < after and dict(old['plan'], max_output_tokens=after) == new['plan'],
             'plans must differ only by a higher output ceiling')
+    if require_same_claux:
+        require(claux_digest(previous, old['plan']) == claux_digest(current, new['plan']),
+                'Claux snapshots differ between studies')
     rows = []
     for a, b in zip(old['pairs'], new['pairs'], strict=True):
         for arm in ARMS:
@@ -45,8 +57,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('previous', type=Path)
     parser.add_argument('current', type=Path)
+    parser.add_argument('--require-same-claux', action='store_true',
+                        help='Verify both snapshots and every worker spec used the same Claux binary')
     args = parser.parse_args()
-    rows = compare(args.previous, args.current)
+    rows = compare(args.previous, args.current, require_same_claux=args.require_same_claux)
     with (args.current / 'comparison.csv').open('w', newline='') as out:
         writer = csv.DictWriter(out, fieldnames=list(rows[0]), lineterminator='\n')
         writer.writeheader()

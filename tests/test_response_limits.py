@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import patch
 
 import paired_study
-from compare_limits import peak_completion, compare
+from compare_limits import peak_completion, compare, claux_digest
+from self_host_demo import digest
 
 
 class Limits(unittest.TestCase):
@@ -25,12 +26,12 @@ class Limits(unittest.TestCase):
 
     def test_limit_precedence(self):
         base = self.plan()
-        self.assertEqual(base['max_output_tokens'], 32768)
+        self.assertEqual(base['max_output_tokens'], 65536)
         self.assertEqual(base['calls_per_arm'], 4)
         self.assertEqual(self.plan(OLLO_EVAL_MAX_OUTPUT_TOKENS='16384'),
                          dict(base, max_output_tokens=16384))
-        self.assertEqual(self.plan('--max-output-tokens', '65536', OLLO_EVAL_MAX_OUTPUT_TOKENS='16384'),
-                         dict(base, max_output_tokens=65536))
+        self.assertEqual(self.plan('--max-output-tokens', '32768', OLLO_EVAL_MAX_OUTPUT_TOKENS='16384'),
+                         dict(base, max_output_tokens=32768))
 
     def test_bad_limits_rejected(self):
         for n in ('0', '-1', '65537', 'invalid'):
@@ -56,6 +57,22 @@ class Limits(unittest.TestCase):
             db.commit()
             db.close()
             self.assertEqual(peak_completion(root), 70)
+
+    def test_snapshot_must_match_both_worker_specs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'claux').write_bytes(b'worker')
+            plan = dict(pairs=[dict(case='pair')])
+            for arm in paired_study.ARMS:
+                folder = root / 'pair' / arm
+                folder.mkdir(parents=True)
+                spec = dict(worker=dict(claux_sha256=digest(b'worker')))
+                (folder / 'spec.json').write_text(json.dumps(spec))
+            self.assertEqual(claux_digest(root, plan), digest(b'worker'))
+            spec['worker']['claux_sha256'] = digest(b'other')
+            (root / 'pair/memory/spec.json').write_text(json.dumps(spec))
+            with self.assertRaises(RuntimeError):
+                claux_digest(root, plan)
 
     def test_refuse_different_models(self):
         data = [dict(plan=dict(max_output_tokens=limit, model=model))

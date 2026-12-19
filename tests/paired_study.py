@@ -49,8 +49,8 @@ def main():
     parser.add_argument('directory', type=Path)
     parser.add_argument('--pilot', required=True, type=Path)
     parser.add_argument('--max-output-tokens', type=int,
-                        default=os.environ.get('OLLO_EVAL_MAX_OUTPUT_TOKENS', '32768'),
-                        help='Per-response token ceiling (default 32768 or OLLO_EVAL_MAX_OUTPUT_TOKENS)')
+                        default=os.environ.get('OLLO_EVAL_MAX_OUTPUT_TOKENS', '65536'),
+                        help='Per-response token ceiling (default 65536 or OLLO_EVAL_MAX_OUTPUT_TOKENS)')
     parser.add_argument('--call-budget', type=int, default=96,
                         help='Stop before a batch could exceed this total call budget')
     args = parser.parse_args()

@@ -125,7 +125,7 @@ schedule with a higher response ceiling for both arms.
 
 ## Higher coordinator response limit
 
-The paired study now defaults to 32,768 output tokens per coordinator call.
+The first increase set the paired study ceiling to 32,768 tokens per call.
 An explicit --max-output-tokens overrides OLLO_EVAL_MAX_OUTPUT_TOKENS.
 Values from 1 to 65,536 are accepted. Ollo caps the managed Claux worker's
 output reservation at the smaller of the configured limit and 16,384 to
@@ -173,3 +173,41 @@ the limits, executable pinning stopped one attempt after two calls when
 the Claux build changed during launch. The subsequent fixed-snapshot
 comparison used 68 calls. In total the follow-up used 152 calls including
 infrastructure failures. Missing usage prevents a complete cost comparison.
+
+## 65,536-token repeat
+
+The paired study now defaults to 65,536 coordinator output tokens.
+The managed worker still reserves up to 16,384. For this repeat we reused
+the previous study's saved Claux executable. The comparison verified both
+snapshots and the pinned digest in all 48 worker specifications. Cases,
+order, practice example, four-call budget and 150-second request timeout
+were unchanged. The run used 70 calls.
+
+| Coordinator ceiling | Fresh solved | Memory solved | Verified total |
+| --- | ---: | ---: | ---: |
+| 32,768 | 9/12 | 11/12 | 20/24 |
+| 65,536 | 11/12 | 9/12 | 20/24 |
+
+Seventeen runs solved at both limits, three only at each limit and one
+at neither. All 20 tested edits passed. Three coordinator calls timed out.
+The fourth unresolved run (w3-e2-003, memory) exhausted its four calls
+after the worker returned a diff. Its array passed all 12 visible and
+277 hidden cases in a separate offline Python check. It never reached
+application, isolated verification or promotion and remains unsolved.
+
+There were no length stops. One successful response exceeded 32,768
+tokens (34,154 on w3-e2-005, memory). That case also succeeded in the
+previous study. No newly solved run used the additional output space in
+a completed response. The higher ceiling showed no net improvement in
+completion. The fresh and memory rankings reversed again. With just one
+run per condition per case, neither ranking is reliable.
+
+See docs/paired-response-64k.csv. To repeat with a trusted retained snapshot,
+use the previous delegated scope setup with a new trial directory.
+
+```sh
+export OLLO_TEST_CLAUX="$PWD/target/paired-high/claux"
+python3 -B tests/paired_study.py live target/paired-64k --pilot target/lab-pilot --max-output-tokens 65536
+python3 -B tests/study_results.py target/paired-64k
+python3 -B tests/compare_limits.py target/paired-high target/paired-64k --require-same-claux
+```
