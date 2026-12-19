@@ -7,6 +7,8 @@
   {"name":"halve","goal":"Divide by two","old":"x","new":"x / 2","examples":[[8,4],[5,2]],"fault":"denial"},
   {"name":"decrement","goal":"Subtract one","old":"x","new":"x - 1","examples":[[2,1],[0,-1]],"fault":"provider_failure"},
   {"name":"nonnegative","goal":"Clamp negative inputs to zero","old":"x","new":"x.max(0)","examples":[[-1,0],[2,2]],"fault":"crash"},
+  {"name":"delayed","goal":"Return the input unchanged","old":"-x","new":"x","examples":[[1,1]],"fault":"timeout"},
+  {"name":"quadruple","goal":"Multiply by four","old":"x","new":"x * 4","examples":[[3,12],[-2,-8]],"fault":"last_call"},
   {"name":"triple","goal":"Multiply by three","old":"x","new":"x * 3","examples":[[3,9],[-2,-6]],"fault":"budget"},
   {"name":"remainder","goal":"Return the remainder after division by two","old":"x","new":"x % 2","examples":[[5,1],[8,0]],"fault":"unauthorized"}
 ]

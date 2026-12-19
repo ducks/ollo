@@ -33,6 +33,13 @@ class Limits(unittest.TestCase):
         self.assertEqual(self.plan('--max-output-tokens', '32768', OLLO_EVAL_MAX_OUTPUT_TOKENS='16384'),
                          dict(base, max_output_tokens=32768))
 
+    def test_request_timeout_config(self):
+        self.assertEqual(self.plan()['request_timeout'], 300)
+        self.assertEqual(self.plan('--request-timeout', '150')['request_timeout'], 150)
+        for value in ('0', '601'):
+            with self.assertRaises(SystemExit), patch('sys.stderr'):
+                self.plan('--request-timeout', value)
+
     def test_bad_limits_rejected(self):
         for n in ('0', '-1', '65537', 'invalid'):
             with self.assertRaises(SystemExit), patch('sys.stderr'):
@@ -45,6 +52,7 @@ class Limits(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'Worker failed'):
                 paired_study.execute(Path(tmp), case, paired_study.ARMS, [])
             self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[1]['request_timeout'], 300)
 
     def test_peak_is_per_completed_call(self):
         with tempfile.TemporaryDirectory() as temp:

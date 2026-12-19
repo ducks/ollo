@@ -31,6 +31,9 @@ def claux_digest(root, plan):
 
 def compare(previous, current, *, require_same_claux=False):
     old, new = analyze(previous), analyze(current)
+    for study in (old, new):
+        # Plans recorded before request timeouts became configurable used 150s.
+        study['plan'].setdefault('request_timeout', 150)
     before = old['plan']['max_output_tokens']
     after = new['plan']['max_output_tokens']
     require(before < after and dict(old['plan'], max_output_tokens=after) == new['plan'],

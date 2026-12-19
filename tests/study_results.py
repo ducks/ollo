@@ -29,6 +29,7 @@ def read_result(folder, plan, case, memory):
         provider = json.loads(config)
         require(objective == trial.TASK['goal'] and provider['model'] == plan['model']
                 and provider['max_output_tokens'] == plan['max_output_tokens']
+                and provider['timeout_seconds'] == plan.get('request_timeout', 150)
                 and limit == plan['calls_per_arm'], 'objective or provider mismatch')
         rows = db.execute("SELECT outcome FROM actions WHERE agent_id=? AND tool='worker.patch_verify' "
                           "AND status IN ('succeeded','failed_known')", (report['agent'],)).fetchall()

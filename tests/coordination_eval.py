@@ -28,11 +28,12 @@ def git(repo, *args):
     return subprocess.check_output(['git', *args], cwd=repo, text=True).strip()
 
 
-def client(binary, root):
+def client(binary, root, *, coordinate_timeout=600):
     command = [binary, '--db', root / 'state.db']
 
     def cli(*args):
-        result = subprocess.run([*command, *args], text=True, capture_output=True, timeout=600)
+        timeout = coordinate_timeout if args[0] == 'coordinate' else 600
+        result = subprocess.run([*command, *args], text=True, capture_output=True, timeout=timeout)
         require(result.returncode == 0, f'{args[0]}: {result.stderr[:1000]}')
         return json.loads(result.stdout)
 
@@ -86,7 +87,7 @@ def setup(root, task, seeded=False, experiment=None):
     git(repo, 'add', '.')
     git(repo, 'commit', '--no-gpg-sign', '-qm', 'Fixture baseline')
     copies = [root / 'candidate-1', root / 'candidate-2']
-    if experiment:
+    if experiment or task.get('fault') == 'last_call':
         copies = copies[:1]
     for directory in [root / 'work', *copies]:
         shutil.copytree(repo, directory, ignore=shutil.ignore_patterns('.git'))
@@ -110,7 +111,7 @@ def setup(root, task, seeded=False, experiment=None):
     spec = dict(worker=worker, target=TARGET, repo=str(repo), base=git(repo, 'rev-parse', 'HEAD'),
                 branch='feature/' + name, subject='Fix ' + name, verification=verification,
                 checkouts=list(map(str, copies)))
-    if experiment and experiment is not wsp:
+    if (experiment and experiment is not wsp) or task.get('fault') == 'last_call':
         spec['deterministic_patch_steps'] = True
     if seeded:
         require(task == RECOVERY, 'seeded setup requires the recovery fixture')
@@ -136,7 +137,9 @@ def setup(root, task, seeded=False, experiment=None):
                       "If the tests fail, diagnose the failure and obtain a corrected edit against the original. "
                       "failed_example_indices are zero-based positions in the examples above. "
                       "Each worker gets a fresh copy of the original file.")
-    cli, command = client(binary, root)
+    # One CLI invocation can run a worker and then wait for a coordinator response.
+    deadline = worker['timeout_seconds'] + task.get('request_timeout', 150) + 60
+    cli, command = client(binary, root, coordinate_timeout=max(600, deadline))
     agent = cli('create', '--workspace', root / 'work', '--objective', objective)['id']
     for tool in ('workspace.read', 'claux.worker', 'worker.patch_apply', 'worker.patch_verify',
                  'worker.patch_promote'):
@@ -193,9 +196,11 @@ def run(root, task, endpoint, live, server=None, resume=False, seeded=False, una
         output_limit = str(task.get('max_output_tokens', 2048))
         if live:
             output_limit = os.environ.get('OLLO_EVAL_MAX_OUTPUT_TOKENS', output_limit)
+        if fault == 'last_call':
+            budget = 3
         cli('configure', agent, '--model', model, '--endpoint', endpoint, *auth,
             '--max-calls', '1' if fault == 'budget' else str(budget), '--max-output-tokens', output_limit,
-            '--timeout-seconds', '150')
+            '--timeout-seconds', str(task.get('request_timeout', 150)))
     require(('initial_candidate' in spec) == seeded, 'trial setup mode differs')
     if seeded:
         fault = 'fixed_initial_candidate'
@@ -325,6 +330,10 @@ def scripted(task):
                 self.server.started.set()
                 self.server.release.wait(20)
                 return
+            if fault == 'timeout':
+                self.server.attempt += 1
+                self.server.release.wait(10)
+                return
             if fault == 'provider_failure':
                 self.send_error(503)
                 return
@@ -373,9 +382,11 @@ def scripted(task):
 def suite(root):
     expected = dict(denial='denied', drift='action_failed', crash='reconciliation_required',
                     unauthorized='review_required', budget='model_budget_exhausted',
-                    provider_failure='model_outcome_unknown')
+                    provider_failure='model_outcome_unknown', timeout='model_outcome_unknown')
     rows = []
     for task in TASKS:
+        if task['fault'] == 'timeout':
+            task = dict(task, request_timeout=1)
         directory = root / task['name']
         directory.mkdir()
         fault = task['fault']
@@ -391,7 +402,15 @@ def suite(root):
                 try:
                     outcome = run(directory, task, f'http://127.0.0.1:{server.server_port}/v1/chat/completions',
                                   False, server)
+                    if fault == 'timeout':
+                        require(outcome['diagnostic']['kind'] == 'timeout', 'missing timeout diagnostic')
+                        cli, _ = client(Path(os.environ.get('OLLO_BIN', SOURCE / 'target/debug/ollo')), directory)
+                        again = cli('coordinate', outcome['agent'], '--spec', directory / 'spec.json')
+                        require(again['reason'] == 'reconciliation_required'
+                                and again['metrics']['model_calls'] == 1 and server.attempt == 1,
+                                'ambiguous request retried')
                 finally:
+                    server.release.set()
                     server.shutdown()
                     thread.join()
             m = outcome['metrics']
@@ -399,6 +418,10 @@ def suite(root):
                        verified=outcome['verified'], metrics=m, duration_seconds=outcome['duration_seconds'])
             require(m['approvals'] == sum(d['allowed'] for d in outcome['decisions']), 'approval accounting')
             require(m['interventions'] == 0, 'unexpected human intervention')
+            if fault == 'last_call':
+                require(m['model_calls'] == 3 and m['remaining_calls'] == 0
+                        and m['patch_proposals'] == 3 and m['approvals'] == 5,
+                        'last call did not lead to three approved local steps')
             require(m['rejected_decisions'] == int(fault == 'unauthorized'), 'incorrect rejection count')
             require(m['repairs_requested'] == int(fault in ('bad_diff', 'test_failure')), 'repair count')
             require(outcome['reason'] == reason and outcome['objective_completed'] == (reason == 'review_branch_created'),
@@ -417,7 +440,8 @@ def suite(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
-    live_tasks = [*TASKS, RECOVERY, *(m.TASK for m in WEIGHT_TRIALS.values())]
+    live_tasks = [t for t in TASKS if t['fault'] not in ('timeout', 'last_call')]
+    live_tasks.extend([RECOVERY, *(m.TASK for m in WEIGHT_TRIALS.values())])
     parser.add_argument('--live', choices=[task['name'] for task in live_tasks])
     parser.add_argument('--seeded', action='store_true', help='Approve the four fixed setup actions for ceil_half')
     parser.add_argument('--unattended', action='store_true', help='Use the bounded recovery or WSP policy')

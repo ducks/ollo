@@ -112,7 +112,7 @@ directory for each command.
 
 ```sh
 python3 -B tests/paired_study.py plan target/paired-plan --pilot target/lab-pilot --max-output-tokens 16384
-python3 -B tests/paired_study.py live target/paired-live --pilot target/lab-pilot --max-output-tokens 16384
+python3 -B tests/paired_study.py live target/paired-live --pilot target/lab-pilot --max-output-tokens 16384 --request-timeout 150
 python3 -B tests/study_results.py target/paired-live
 OLLO_PAIRED_REPLAY=target/paired-live python3 -B -m unittest discover -s tests -p 'test_paired_study.py'
 ```
@@ -139,7 +139,7 @@ in flight can finish. The default aggregate budget is 96 calls. Use
 --call-budget to lower it. Each batch must fit at its worst-case size.
 
 ```sh
-python3 -B tests/paired_study.py live target/paired-high --pilot target/lab-pilot --max-output-tokens 32768
+python3 -B tests/paired_study.py live target/paired-high --pilot target/lab-pilot --max-output-tokens 32768 --request-timeout 150
 python3 -B tests/study_results.py target/paired-high
 python3 -B tests/compare_limits.py target/paired-live target/paired-high
 ```
@@ -207,7 +207,29 @@ use the previous delegated scope setup with a new trial directory.
 
 ```sh
 export OLLO_TEST_CLAUX="$PWD/target/paired-high/claux"
-python3 -B tests/paired_study.py live target/paired-64k --pilot target/lab-pilot --max-output-tokens 65536
+python3 -B tests/paired_study.py live target/paired-64k --pilot target/lab-pilot --max-output-tokens 65536 --request-timeout 150
 python3 -B tests/study_results.py target/paired-64k
 python3 -B tests/compare_limits.py target/paired-high target/paired-64k --require-same-claux
 ```
+
+
+## Orchestration after the 65,536-token study
+
+The paired runner now allows 300 seconds per provider request. Use
+--request-timeout with an integer from 1 to 600 seconds to override this.
+The per-worker execution cap stays at 360 seconds. The outer CLI deadline
+allows for the worker and a subsequent coordinator call plus cleanup.
+The plan records the request timeout. Analysis treats older plans as
+150 seconds and checks each journal against its plan. A timeout still
+requires reconciliation because the provider may have processed the request.
+
+When a worker spends the final call producing a valid diff, a sole eligible
+deterministic patch step can proceed to approval. Application, testing and
+promotion still require separate approvals. The four-call cap is unchanged.
+
+An offline replay of the saved w3-e2-003 memory proposal used a fresh
+fixture and a scripted loopback provider. The worker returned that edit
+on the last of three calls. With zero calls left, the coordinator obtained
+three separate local approvals, verified 12 visible and 277 hidden cases
+and created a review branch. The original study results remain unchanged.
+The longer deadline has not been evaluated in a new live study.

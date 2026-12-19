@@ -19,7 +19,7 @@ export OLLO_TEST_CGROUP="$cg"
 python3 -B tests/coordination_eval.py target/coordination-suite
 ```
 
-This runs ten deterministic trials using a scripted loopback provider, real
+This runs twelve deterministic trials using a scripted loopback provider, real
 sandboxed Claux workers, isolated offline Cargo tests and temporary Git
 repositories. The script makes fixture approval decisions. It also invokes
 the CLI twice at each pending approval, expecting identical results. It
@@ -90,8 +90,11 @@ promotion or automatic retry.
 
 Keep the same spec, grants, provider and delegated scope path throughout
 a trial. Changing configuration stops coordination. Decisions and proposals
-commit together. Denials, exhausted budgets, invalid decisions, pauses and
-unknown outcomes stop dispatch. Use existing owner recovery procedures for
+commit together. Denials, invalid decisions, pauses and unknown outcomes
+stop dispatch. An exhausted call budget blocks further model requests.
+A fixed setup or a sole deterministic patch step can still propose local
+work. Each step requires the original grants and an exact approval.
+A seeded worker still requires model budget. Use existing owner recovery procedures for
 uncertain effects. Reconciliation ends the experiment for that agent.
 
 ## Measurement
