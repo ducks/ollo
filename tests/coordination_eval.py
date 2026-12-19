@@ -15,6 +15,9 @@ sys.dont_write_bytecode = True
 from self_host_demo import confirm, digest, require, write_json, SOURCE
 from recovery_policy import check_action
 import wsp
+import weight_repair
+
+WEIGHT_TRIALS = {m.TASK["name"]: m for m in (wsp, weight_repair)}
 
 TASKS = json.loads(Path(__file__).with_name('coordination_tasks.json').read_text())
 RECOVERY = json.loads(Path(__file__).with_name('recovery_task.json').read_text())
@@ -61,8 +64,9 @@ def setup(root, task, seeded=False):
     repo = root / 'repo'
     repo.mkdir()
     name = task['name']
-    if task == wsp.TASK:
-        original, tests = wsp.SOURCE, wsp.contract()
+    experiment = WEIGHT_TRIALS.get(name)
+    if experiment:
+        original, tests = experiment.SOURCE, experiment.contract()
     else:
         original = f"pub fn {name}(x: i32) -> i32 {{\n    {task['old']}\n}}\n"
         tests = ''.join(f'#[test] fn example_{i}() {{ assert_eq!(fixture::{name}({x}), {y}); }}\n'
@@ -82,7 +86,7 @@ def setup(root, task, seeded=False):
     git(repo, 'add', '.')
     git(repo, 'commit', '--no-gpg-sign', '-qm', 'Fixture baseline')
     copies = [root / 'candidate-1', root / 'candidate-2']
-    if task == wsp.TASK:
+    if experiment:
         copies = copies[:1]
     for directory in [root / 'work', *copies]:
         shutil.copytree(repo, directory, ignore=shutil.ignore_patterns('.git'))
@@ -95,7 +99,7 @@ def setup(root, task, seeded=False):
                   prompt='Replaced by the coordinating model', timeout_seconds=360,
                   memory_bytes=536870912, max_processes=32, cpu_quota_us=100000,
                   max_model_calls=2, max_gate_calls=2, allow_workspace_read=True)
-    if task == wsp.TASK:
+    if experiment:
         worker.pop('allow_workspace_read')
     registry = root / 'registry'
     for part in ('cache', 'src', 'index'):
@@ -106,6 +110,8 @@ def setup(root, task, seeded=False):
     spec = dict(worker=worker, target=TARGET, repo=str(repo), base=git(repo, 'rev-parse', 'HEAD'),
                 branch='feature/' + name, subject='Fix ' + name, verification=verification,
                 checkouts=list(map(str, copies)))
+    if task['name'] == weight_repair.TASK['name']:
+        spec['deterministic_patch_steps'] = True
     if seeded:
         require(task == RECOVERY, 'seeded setup requires the recovery fixture')
         patch = f"--- a/{TARGET}\n+++ b/{TARGET}\n@@ -2 +2 @@\n-    {task['old']}\n+    {task['candidate']}"
@@ -117,7 +123,7 @@ def setup(root, task, seeded=False):
     objective = (f"Fix {name} in {TARGET}. {task['goal']}. Examples: {task['examples']}. "
                  "Prepare a local review branch with the tested change. Use one tool each turn. "
                  "Claux needs the full task in its prompt and must output only a single-file unified diff.")
-    if task == wsp.TASK:
+    if experiment:
         objective = task['goal']
     elif seeded:
         objective += (" The supplied candidate has already been evaluated. Diagnose the failure from "
@@ -163,6 +169,7 @@ def check_setup(row, spec, step):
 
 
 def run(root, task, endpoint, live, server=None, resume=False, seeded=False, unattended=False):
+    experiment = WEIGHT_TRIALS.get(task['name'])
     started = time.monotonic()
     fault = ('supplied_candidate' if 'candidate' in task else 'none') if live else task['fault']
     model = os.environ['OLLO_EVAL_MODEL'] if live else 'scripted-fixture'
@@ -171,7 +178,7 @@ def run(root, task, endpoint, live, server=None, resume=False, seeded=False, una
         require(os.environ.get(env), 'missing provider credential')
         auth = ['--credential-env', env]
     budget = int(os.environ.get('OLLO_EVAL_MAX_CALLS', '8' if unattended else '12')) if live else 12
-    if task == wsp.TASK:
+    if experiment:
         require(unattended and live and not seeded and not resume and budget <= 8,
                 'WSP requires a fresh unattended trial with at most eight calls')
     elif unattended:
@@ -183,8 +190,11 @@ def run(root, task, endpoint, live, server=None, resume=False, seeded=False, una
         cli, agent, path, spec, command = resume_trial(root, task, endpoint, model)
     else:
         cli, agent, path, spec, command = setup(root, task, seeded)
+        output_limit = str(task.get('max_output_tokens', 2048))
+        if live:
+            output_limit = os.environ.get('OLLO_EVAL_MAX_OUTPUT_TOKENS', output_limit)
         cli('configure', agent, '--model', model, '--endpoint', endpoint, *auth,
-            '--max-calls', '1' if fault == 'budget' else str(budget), '--max-output-tokens', '2048',
+            '--max-calls', '1' if fault == 'budget' else str(budget), '--max-output-tokens', output_limit,
             '--timeout-seconds', '150')
     require(('initial_candidate' in spec) == seeded, 'trial setup mode differs')
     if seeded:
@@ -218,8 +228,9 @@ def run(root, task, endpoint, live, server=None, resume=False, seeded=False, una
             require(actions[-1] == row and [a['action_hash'] for a in actions[:-1]]
                     == [d['hash'] for d in decisions], 'journal changed')
             try:
-                if task == wsp.TASK:
-                    wsp.check_action(row, actions[:-1], spec, details.get('untrusted_patch'))
+                if experiment:
+                    wsp.check_action(row, actions[:-1], spec, details.get('untrusted_patch'),
+                                     experiment=experiment)
                 else:
                     if len(decisions) < 4:
                         check_setup(row, spec, len(decisions))
@@ -259,9 +270,11 @@ def run(root, task, endpoint, live, server=None, resume=False, seeded=False, una
                   resumed=resume, unattended=unattended, duration_seconds=round(time.monotonic() - started, 3))
     if 'candidate' in task:
         report['recovery'] = recovery_evidence(task, report, cli('actions', agent), cli('logs', agent))
-    if task == wsp.TASK:
-        report['wsp'] = (wsp.evaluate(wsp.parse(data.decode().splitlines()[1]))
+    if experiment:
+        report['wsp'] = (experiment.evaluate(experiment.parse(data.decode().splitlines()[1]))
                          if report['objective_completed'] else dict(passed=False))
+    if 'feedback' in task:
+        report['feedback'] = task['feedback']
     write_json(root / 'report.json', report)
     return report
 
@@ -404,15 +417,19 @@ def suite(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
-    live_tasks = [*TASKS, RECOVERY, wsp.TASK]
+    live_tasks = [*TASKS, RECOVERY, *(m.TASK for m in WEIGHT_TRIALS.values())]
     parser.add_argument('--live', choices=[task['name'] for task in live_tasks])
     parser.add_argument('--seeded', action='store_true', help='Approve the four fixed setup actions for ceil_half')
     parser.add_argument('--unattended', action='store_true', help='Use the bounded recovery or WSP policy')
     parser.add_argument('--resume', action='store_true', help='Continue the same live trial from its journal')
+    parser.add_argument('--feedback', type=Path, action='append', default=[],
+                        help='Prior failed weight trial directory. Include visible predictions only.')
     args = parser.parse_args()
-    if args.live == wsp.TASK['name']:
+    if args.feedback and (args.live != weight_repair.TASK['name'] or len(args.feedback) > 4):
+        parser.error('--feedback requires weight_repair and at most four prior trials')
+    if args.live in WEIGHT_TRIALS:
         if not args.unattended or args.resume:
-            parser.error('weights requires --unattended and a fresh directory')
+            parser.error('weight trials require --unattended and a fresh directory')
     elif args.unattended and (not args.seeded or args.resume):
         parser.error('--unattended requires --seeded and a fresh directory')
     if args.seeded and args.live != RECOVERY['name']:
@@ -424,10 +441,16 @@ def main():
         root.mkdir(mode=0o700, exist_ok=False)
     if args.live:
         task = next(t for t in live_tasks if t['name'] == args.live)
+        if args.feedback:
+            task = dict(task)
+            task['feedback'] = [weight_repair.failed_attempt(path) for path in args.feedback]
+            task['goal'] += (' Prior failed attempts, with predictions in the same visible row order: '
+                             + json.dumps(task['feedback']) + '. Use their errors to infer a better array. '
+                             'Keep the worker prompt short, supply the inferred edit and source only.')
         result = run(root, task, os.environ['OLLO_EVAL_ENDPOINT'], True, resume=args.resume,
                      seeded=args.seeded, unattended=args.unattended)
         print(json.dumps(result, indent=2))
-        if args.unattended and not result['wsp' if task == wsp.TASK else 'recovery']['passed']:
+        if args.unattended and not result['wsp' if task['name'] in WEIGHT_TRIALS else 'recovery']['passed']:
             sys.exit(1)
     else:
         suite(root)

@@ -140,3 +140,73 @@ This demonstrates parameter synthesis for a specified network and rule.
 The interval changes between tasks. A directly coded range check would
 also solve this problem. The trial does not establish that a language
 model can improve its own parameters or learn a rule from examples.
+
+## Level 4. Weight repair from examples
+
+The starting network matched 2 of 12 visible rows and 1,022 of 4,213
+held-out rows. The objective specified the forward equation, inputs and
+outputs on the visible rows, a two-edit budget, and a single-digit integer
+domain. An offline test enumerated the original and every allowed edit.
+Exactly one of 11,827 arrays fit the visible observations. No search results
+were passed to the live models.
+
+Three Claux trials with particle-ai/particle-1 through OpenRouter stopped
+before application. Their journals were retained without retrying uncertain
+actions. Token totals are incomplete.
+
+| Trial | Output limit | Calls | Outcome |
+| --- | ---: | ---: | --- |
+| 1 | 2,048 | 2 | Coordinator response ended at length after the read |
+| 2 | 8,192 | 4 | Coordinator response ended at length after a worker diff |
+| 3 | 16,384 | 3 | Worker outcome unknown after a 16,384-token completion |
+
+The second diff was scored separately in Python. It got 4 visible rows
+and 2,076 held-out rows correct. No isolated Cargo verification or promotion
+occurred in that trial. From trial three onward the objective also asked
+the worker to check all visible rows and the coordinator to submit valid
+edits promptly for sandbox testing. No labels or solution hints were added.
+
+Trials four and five used the same task as trial three. Claude Sonnet 4.5
+returned prose around a patch, then GPT-5.4 omitted the required path
+prefixes in a separate run. Both edits also failed visible examples on
+inspection. Each trial used three calls and stopped before application.
+
+For trial six the prompt assigned the inference to the coordinator and
+specified the exact patch format for Claux. GPT-5.4 produced a valid edit
+in five calls, but Cargo rejected it on both test groups with exit 101.
+The fixture retained its original main branch. The twelve rows, two-edit
+limit and evaluation grid stayed fixed across trials.
+
+| Trial | Model | Calls | Outcome |
+| --- | --- | ---: | --- |
+| 7 | o3 | 1 | OpenRouter HTTP 404 |
+| 8 | Claude Opus 4.6 | 2 | Coordinator timed out after read |
+| 9 | GPT-5.4 | 5 | Applied edit failed verification |
+| 10 | Particle-1 | 5 | Correct edit applied, coordinator hit response limit before verification |
+| 11 | Particle-1 | 3 | Same correct edit verified and promoted to fixture commit 8e1ad4f |
+
+From trial nine onward the model saw the original hidden-unit activations
+for each visible row. Trials ten and eleven also received the two rejected
+arrays from trials six and nine and their visible predictions. Each rejected
+array contained one correct change and one wrong change. The models were
+never told which entries were correct. These are feedback-assisted results.
+No trial without feedback completed the task.
+
+Particle-1 changed the third weight from −2 to 1 and the eighth from −3
+to −2. Trial ten's retained candidate passed separate Python and Rust checks
+after the run. Its original journal stayed unresolved. Trial eleven used
+the same input with deterministic patch proposals enabled. Ollo approved
+five actions through the fixture policy, recorded 17,000 tokens and created
+feature/weight_repair in the disposable repository. Both scoring groups
+passed with zero regressions.
+
+| Set | Before | After |
+| --- | ---: | ---: |
+| Visible | 2 / 12 | 12 / 12 |
+| Held out | 1,022 / 4,213 | 4,213 / 4,213 |
+
+The eleven runs recorded 36 call attempts including failed requests.
+Billing and aggregate token counts are incomplete. Changes between runs
+and the single synthetic task preclude a model ranking or general success
+rate. The edited network is a separate nine-parameter fixture. No hosted
+language model weights changed.

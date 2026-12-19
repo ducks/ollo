@@ -158,3 +158,22 @@ async fn only_worker_prompt_can_vary() {
     assert_eq!(report["metrics"]["approvals"], 0);
     assert_eq!(report["objective_completed"], false);
 }
+
+#[tokio::test]
+async fn deterministic_patch_steps_are_opt_in_and_do_not_choose_a_worker_or_read() {
+    let (_root, mut store, id, mut spec) = fixture();
+    assert!(!spec.deterministic_patch_steps);
+    assert!(serde_json::to_value(&spec)
+        .unwrap()
+        .get("deterministic_patch_steps")
+        .is_none());
+    spec.deterministic_patch_steps = true;
+    let mut model = Decision("read_target", json!({}), 0);
+    let first = run(&mut store, &id, &spec, &mut model).await.unwrap();
+    assert_eq!(model.2, 1);
+    assert_eq!(first["metrics"]["patch_proposals"], 0);
+    assert_eq!(first["pending"]["tool"], "workspace.read");
+    assert_eq!(first["reason"], "approval_required");
+    spec.deterministic_patch_steps = false;
+    assert!(run(&mut store, &id, &spec, &mut model).await.is_err());
+}

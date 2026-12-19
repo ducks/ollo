@@ -67,7 +67,11 @@ def evaluate(terms, *, freeze_at=None):
                 timer_weights=instantiate(terms, *TASK['examples'][0]))
 
 
-def check_action(row, history, spec, patch):
+def check_action(row, history, spec, patch, *, experiment=None):
+    source = experiment.SOURCE if experiment else SOURCE
+    task = experiment.TASK if experiment else TASK
+    decode = experiment.parse if experiment else parse
+    score = experiment.evaluate if experiment else evaluate
     i = len(history)
     require(i < len(STEPS) and row['tool'] == STEPS[i] and row['status'] == 'approval_pending'
             and all(a['tool'] == STEPS[j] and a['status'] == 'succeeded'
@@ -76,25 +80,25 @@ def check_action(row, history, spec, patch):
     if i == 0:
         require(args == dict(path='src/lib.rs'), 'unexpected read')
     elif i == 1:
-        require(json.loads(history[0]['outcome'])['content'] == SOURCE
+        require(json.loads(history[0]['outcome'])['content'] == source
                 and args == dict(spec['worker'], prompt=args['prompt'])
                 and not args.get('allow_workspace_read') and 0 < len(args['prompt']) <= 8192,
                 'unexpected WSP worker')
     elif i == 2:
         line = added_line(patch)
-        parse(line)
-        data = SOURCE.replace(SOURCE.splitlines()[1], line)
+        decode(line)
+        data = source.replace(source.splitlines()[1], line)
         check = args['check']
         require(args['checkout'] == spec['checkouts'][0] and check['target'] == 'src/lib.rs'
                 and check['source'] == 'runtime' and check['status'] == 'passed'
                 and check['base_action_id'] == history[0]['id']
                 and check['action_id'] == history[1]['id'] and check['action_hash'] == history[1]['action_hash']
-                and check['base_sha256'] == digest(SOURCE.encode())
+                and check['base_sha256'] == digest(source.encode())
                 and check['result_sha256'] == digest(data.encode()), 'unexpected weights edit')
     else:
-        check_verification_or_promotion(row, history, spec, TASK)
+        check_verification_or_promotion(row, history, spec, task)
         if i == 4:
-            require(evaluate(parse(added_line(patch)))['passed'], 'independent evaluation failed')
+            require(score(decode(added_line(patch)))['passed'], 'independent evaluation failed')
 
 
 def added_line(patch):

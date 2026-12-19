@@ -206,3 +206,57 @@ for bounds in (None, (1, 604800), (-5, 8)):
     print(bounds, score['correct'], score['total'])
 PY
 ```
+
+## Level 4. Repair weights from mistakes
+
+Run a fresh trial in the delegated scope with the live provider settings above.
+A run authorizes up to eight calls, with a maximum output of 16,384 tokens
+per provider request. The fixture permits one proposal.
+
+```sh
+python3 -B tests/coordination_eval.py target/weight-trial --live weight_repair --unattended
+```
+
+The coordinator receives a two-input network's forward equation and twelve
+rows of input, current prediction and desired output. It reads the nine
+starting weights. Neither the target function nor the positions of the
+defects appear in the objective. Claux cannot read the workspace. It must
+return a single numeric array with at most two changes, each in −9 through 9.
+The approval policy reconstructs the full source hash before application.
+
+Cargo evaluates the twelve observations and 4,213 disjoint cases from the
+integer grid [−32, 32]². Before promotion Python independently repeats
+the forward pass. Both use the same trusted labels. Perfect exact outputs
+on both sets are required. The report records correct counts and regressions
+in each set under wsp for a promoted candidate. Review branches exist only
+in the disposable repo. A failed trial exits nonzero and retains its journal.
+
+Run the following offline to check that the visible rows identify a unique
+repair in the allowed search space. Enumeration runs only in the test
+suite. The model has no access to its result.
+
+```sh
+python3 -B -m unittest discover -s tests -p 'test_weight_repair.py' -v
+```
+
+The default output limit is configurable with OLLO_EVAL_MAX_OUTPUT_TOKENS
+for live trials. Ollo accepts 1 through 65,536. The provider may impose
+its own limits. OLLO_EVAL_MAX_CALLS separately limits calls per trial.
+
+For a feedback trial, append --feedback PATH once per prior failed trial
+(up to four). The path must contain the report, journal and candidate from
+a known failed verification. The harness checks the candidate hash against
+the local journal and recomputes the twelve visible predictions. Only those
+predictions and the prior numeric array enter the objective. For example,
+the successful trial used two retained local directories.
+
+```sh
+python3 -B tests/coordination_eval.py target/weight-replay --live weight_repair --unattended \
+  --feedback target/weight-repair-6 --feedback target/weight-repair-9
+```
+
+This fixture enables deterministic_patch_steps in the pinned spec. When
+the sole available choice is application, verification or local promotion,
+the runtime records patch_step_proposed and requests normal approval without
+calling the model. The flag defaults to false. Grants, approval hashes,
+uncertainty stops and test requirements remain in effect.
