@@ -111,8 +111,8 @@ settings as the pilot. It can spend up to 96 calls. Use a new output
 directory for each command.
 
 ```sh
-python3 -B tests/paired_study.py plan target/paired-plan --pilot target/lab-pilot
-python3 -B tests/paired_study.py live target/paired-live --pilot target/lab-pilot
+python3 -B tests/paired_study.py plan target/paired-plan --pilot target/lab-pilot --max-output-tokens 16384
+python3 -B tests/paired_study.py live target/paired-live --pilot target/lab-pilot --max-output-tokens 16384
 python3 -B tests/study_results.py target/paired-live
 OLLO_PAIRED_REPLAY=target/paired-live python3 -B -m unittest discover -s tests -p 'test_paired_study.py'
 ```
@@ -122,3 +122,54 @@ the candidate digest against runtime test evidence and repeats scoring
 in Python. It requires all 24 reports. Keep the private trial directories
 locally for replay. A useful next comparison would rerun the same full
 schedule with a higher response ceiling for both arms.
+
+## Higher coordinator response limit
+
+The paired study now defaults to 32,768 output tokens per coordinator call.
+An explicit --max-output-tokens overrides OLLO_EVAL_MAX_OUTPUT_TOKENS.
+Values from 1 to 65,536 are accepted. Ollo caps the managed Claux worker's
+output reservation at the smaller of the configured limit and 16,384 to
+leave input space in its 32,000-token context. The original pilot retains
+its own settings.
+
+Use a new directory and the same live environment. The runner snapshots
+Claux once and runs the first pair before parallel batches. An action
+failure stops that pair and prevents subsequent batches. A batch already
+in flight can finish. The default aggregate budget is 96 calls. Use
+--call-budget to lower it. Each batch must fit at its worst-case size.
+
+```sh
+python3 -B tests/paired_study.py live target/paired-high --pilot target/lab-pilot --max-output-tokens 32768
+python3 -B tests/study_results.py target/paired-high
+python3 -B tests/compare_limits.py target/paired-live target/paired-high
+```
+
+The comparison checks the two plan files, replays scoring from both studies
+and writes comparison.csv in the second directory. Peak response counts
+cover completed calls with reported usage only. A truncated call may have
+no usage record. The low peak shown for an unresolved case can therefore
+belong to an earlier successful call.
+
+| Coordinator limit | Fresh solved | Memory solved | Total solved | Length stops |
+| --- | ---: | ---: | ---: | ---: |
+| 16,384 | 10/12 | 9/12 | 19/24 | 5 |
+| 32,768 | 9/12 | 11/12 | 20/24 | 4 |
+
+Of the five earlier length stops, three succeeded on repeat. Two earlier
+successes stopped at length this time. Three successful runs used more
+than 16,384 completion tokens in a single call, peaking at 23,491.
+Both agents solved nine common cases. Across those cases fresh reported
+117,088 tokens and memory reported 108,506. All 20 tested edits passed.
+The small sample, run variability, changed batching and different Claux
+builds (baseline b9bf08c523, repeat dfc3223df7) limit causal conclusions.
+See docs/paired-response-limits.csv for the individual outcomes.
+
+### Excluded infrastructure runs
+
+The first higher-limit run used 82 calls. Passing 32,768 through as the
+worker reservation caused 20 Claux compaction failures. Three runs timed
+out and one required review. None reached verification. After separating
+the limits, executable pinning stopped one attempt after two calls when
+the Claux build changed during launch. The subsequent fixed-snapshot
+comparison used 68 calls. In total the follow-up used 152 calls including
+infrastructure failures. Missing usage prevents a complete cost comparison.

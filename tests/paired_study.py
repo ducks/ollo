@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import shutil
 from pathlib import Path
 
 from repair_lab import Trial, generate, practice_record, run
@@ -28,13 +29,18 @@ def freeze(cases, pilot):
 
 
 def execute(root, case, order, memory):
+    calls = 0
     for arm in order:
         folder = root / case['id'] / arm
         folder.mkdir(parents=True, mode=0o700)
         trial = Trial(case, memory if arm == 'memory' else [])
         report = run(folder, trial.TASK, os.environ['OLLO_EVAL_ENDPOINT'], True,
                      unattended=True, experiment=trial)
+        calls += report['metrics']['model_calls']
+        if report['reason'] == 'action_failed':
+            raise RuntimeError(f"Worker failed in {folder}. Inspect the journal before spending more calls.")
         print(case['id'], arm, report['reason'], report['metrics']['model_calls'], flush=True)
+    return calls
 
 
 def main():
@@ -42,7 +48,14 @@ def main():
     parser.add_argument('mode', choices=('plan', 'live'))
     parser.add_argument('directory', type=Path)
     parser.add_argument('--pilot', required=True, type=Path)
+    parser.add_argument('--max-output-tokens', type=int,
+                        default=os.environ.get('OLLO_EVAL_MAX_OUTPUT_TOKENS', '32768'),
+                        help='Per-response token ceiling (default 32768 or OLLO_EVAL_MAX_OUTPUT_TOKENS)')
+    parser.add_argument('--call-budget', type=int, default=96,
+                        help='Stop before a batch could exceed this total call budget')
     args = parser.parse_args()
+    if not 1 <= args.max_output_tokens <= 65536:
+        parser.error('--max-output-tokens must be between 1 and 65536')
     cases = list(generate())
     memory = freeze(cases, args.pilot)
     pairs = schedule(cases)
@@ -50,7 +63,7 @@ def main():
     root.mkdir(mode=0o700)
     path = write_json(root / 'memory.json', memory)
     plan = dict(seed=410, model='particle-ai/particle-1', calls_per_arm=4,
-                max_output_tokens=16384, memory_sha256=digest(path.read_bytes()),
+                max_output_tokens=args.max_output_tokens, memory_sha256=digest(path.read_bytes()),
                 cases_sha256=digest(json.dumps(cases,sort_keys=True).encode()),
                 pairs=[dict(case=c['id'], order=order) for c, order in pairs])
     write_json(root / 'plan.json', plan)
@@ -58,12 +71,26 @@ def main():
         require(os.environ['OLLO_EVAL_MODEL'] == plan['model'], 'wrong model')
         os.environ['OLLO_EVAL_MAX_CALLS'] = str(plan['calls_per_arm'])
         os.environ['OLLO_EVAL_MAX_OUTPUT_TOKENS'] = str(plan['max_output_tokens'])
+        # Use one executable across trials even if a concurrent build replaces the original.
+        original = Path(os.environ['OLLO_TEST_CLAUX']).resolve(strict=True)
+        snapshot = root / 'claux'
+        shutil.copyfile(original, snapshot)
+        snapshot.chmod(0o500)
+        require(digest(snapshot.read_bytes()) == digest(original.read_bytes()), 'Claux changed during copy')
+        os.environ['OLLO_TEST_CLAUX'] = str(snapshot)
+        pair_budget = 2 * plan['calls_per_arm']
+        require(args.call_budget >= pair_budget, 'insufficient budget for first pair')
+        # Check the first pair before launching the remaining paid work.
+        spent = execute(root, *pairs[0], memory)
         with ThreadPoolExecutor(max_workers=3) as pool:
-            for group in range(0, len(pairs), 3):
+            for group in range(1, len(pairs), 3):
+                batch = pairs[group:group+3]
+                require(spent + pair_budget * len(batch) <= args.call_budget,
+                        'insufficient remaining budget for next batch')
                 jobs = [pool.submit(execute, root, case, order, memory)
-                        for case, order in pairs[group:group+3]]
+                        for case, order in batch]
                 for job in jobs:
-                    job.result()
+                    spent += job.result()
 
 
 if __name__ == '__main__':
