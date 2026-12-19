@@ -232,4 +232,27 @@ fixture and a scripted loopback provider. The worker returned that edit
 on the last of three calls. With zero calls left, the coordinator obtained
 three separate local approvals, verified 12 visible and 277 hidden cases
 and created a review branch. The original study results remain unchanged.
-The longer deadline has not been evaluated in a new live study.
+## Live repeat after the orchestration changes
+
+The repeat used Particle-1 over OpenRouter, the same pinned Claux build,
+the same schedule and memory, and the same 65,536-token coordinator ceiling.
+The request timeout increased from 150 to 300 seconds and the local patch
+steps could proceed after the last model call. The runner recorded 72 calls.
+
+| Arm | Prior verified | Repeat verified | Repeat reported tokens |
+| --- | ---: | ---: | ---: |
+| Fresh | 11/12 | 12/12 | 163,091 |
+| Memory | 9/12 | 10/12 | 232,764 |
+
+All four previously interrupted runs succeeded. Two other memory runs
+failed. On w1-e2-001 the proposed edit still matched only 6 of 12 visible
+and 112 of 277 hidden cases. On w3-e2-005 the array matched the target,
+but leading spaces before both diff markers made the hunk invalid. The
+runtime rejected it before application. Neither counted as a solve.
+
+The longest coordinator request took approximately 123 seconds according
+to journal timestamps. Every run used three of four calls. Neither the
+longer deadline nor the zero-budget path was necessary for the observed
+results. This repeat cannot establish a causal improvement. On the ten
+mutually solved pairs, memory used 202,861 tokens versus 133,266 for fresh.
+See docs/paired-timeout-results.csv for individual outcomes.
