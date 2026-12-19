@@ -1,0 +1,70 @@
+"""Matched comparison on unseen two-edit networks. Only 'live' uses a provider."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+
+from repair_lab import Trial, generate, practice_record, run
+from self_host_demo import digest, require, write_json
+
+ARMS = ('fresh', 'memory')
+
+
+def schedule(cases):
+    strata = [[c for c in cases if c['split'] == 'evaluation' and c['width'] == w
+               and c['edits'] == 2][:4] for w in (1, 2, 3)]
+    require(all(len(group) == 4 for group in strata), 'incomplete strata')
+    return [(case, ARMS if i % 2 == 0 else ARMS[::-1])
+            for i, group in enumerate(zip(*strata)) for case in group]
+
+
+def freeze(cases, pilot):
+    report = json.loads((pilot / 'practice/report.json').read_text())
+    require(report['task'] == 'lab_' + cases[0]['id'], 'unexpected practice task')
+    record = practice_record(cases[0], report)
+    require([record] == json.loads((pilot / 'memory.json').read_text()), 'memory mismatch')
+    return [record]
+
+
+def execute(root, case, order, memory):
+    for arm in order:
+        folder = root / case['id'] / arm
+        folder.mkdir(parents=True, mode=0o700)
+        trial = Trial(case, memory if arm == 'memory' else [])
+        report = run(folder, trial.TASK, os.environ['OLLO_EVAL_ENDPOINT'], True,
+                     unattended=True, experiment=trial)
+        print(case['id'], arm, report['reason'], report['metrics']['model_calls'], flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mode', choices=('plan', 'live'))
+    parser.add_argument('directory', type=Path)
+    parser.add_argument('--pilot', required=True, type=Path)
+    args = parser.parse_args()
+    cases = list(generate())
+    memory = freeze(cases, args.pilot)
+    pairs = schedule(cases)
+    root = args.directory.resolve()
+    root.mkdir(mode=0o700)
+    path = write_json(root / 'memory.json', memory)
+    plan = dict(seed=410, model='particle-ai/particle-1', calls_per_arm=4,
+                max_output_tokens=16384, memory_sha256=digest(path.read_bytes()),
+                cases_sha256=digest(json.dumps(cases,sort_keys=True).encode()),
+                pairs=[dict(case=c['id'], order=order) for c, order in pairs])
+    write_json(root / 'plan.json', plan)
+    if args.mode == 'live':
+        require(os.environ['OLLO_EVAL_MODEL'] == plan['model'], 'wrong model')
+        os.environ['OLLO_EVAL_MAX_CALLS'] = str(plan['calls_per_arm'])
+        os.environ['OLLO_EVAL_MAX_OUTPUT_TOKENS'] = str(plan['max_output_tokens'])
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for group in range(0, len(pairs), 3):
+                jobs = [pool.submit(execute, root, case, order, memory)
+                        for case, order in pairs[group:group+3]]
+                for job in jobs:
+                    job.result()
+
+
+if __name__ == '__main__':
+    main()
