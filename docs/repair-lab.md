@@ -325,3 +325,38 @@ the total saving over the four mutually solved cases. Strategy used more
 tokens than fresh on each of the other three. The matched totals exclude
 the failures and do not establish an efficiency advantage. No condition
 improved on the fresh completion rate in this small sample.
+
+## Three simultaneous defects
+
+Seed 412 generates two held-out cases at each width (4, 6, 8). Exhaustive
+search checks that only the target fits all 12 visible rows within three
+edits. The same two-edit examples and the same Claux executable were used
+as in the wider study. The strategy prompt adds one sentence about where
+to try a third edit. Run with the same environment and delegated scope as
+above. Only live mode spends provider calls (at most 72).
+
+```sh
+python3 -B tests/complex_study.py plan target/triple-plan --edits 3
+python3 -B tests/complex_study.py live target/triple-run --edits 3
+python3 -B tests/complex_study.py score target/triple-run --edits 3
+```
+
+| Condition | Solved | Reached tests | Calls | Attempts missing usage |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh | 1/6 | 1 | 15 | 3 |
+| Examples | 2/6 | 2 | 17 | 2 |
+| Strategy | 2/6 | 2 | 18 | 1 |
+
+See docs/three-defect-results.csv for the 18 outcomes. Every tested repair
+passed all 12 visible and 277 hidden rows with zero regressions. All three
+conditions solved w8-e3-003. Both memory conditions also solved w4-e3-003,
+where the fresh response hit the length limit.
+
+Four coordinator responses ended at the length limit and two timed out.
+Five Claux actions required reconciliation after worker calls reported
+16,384 completion tokens each. Two workers reported timeouts during
+compaction. After inspecting each worker failure, we launched only the
+unstarted trials, first the second batch and then its final fresh control.
+No attempts were repeated. The 13 stops before verification leave repair
+accuracy on those attempts unknown. These six cases give little evidence
+about the value of memory. The seed also changed from the two-edit study.

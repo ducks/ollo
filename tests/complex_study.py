@@ -60,8 +60,9 @@ def strategy(records):
             f'{hint} Also consider other pairs. Verify all rows, including unchanged outputs.')
 
 
-def prepare(records):
-    cases = [c for c in generate(SEED, 4, widths=WIDTHS, edit_counts=(2,))
+def prepare(records, edits=2):
+    seed = {2: SEED, 3: 412}[edits]
+    cases = [c for c in generate(seed, 4, widths=WIDTHS, edit_counts=(edits,))
              if c['split'] == 'evaluation']
     signatures = {tuple(forward(record[key], *xy) for xy in GRID)
                   for record in records for key in ('before', 'after')}
@@ -71,7 +72,9 @@ def prepare(records):
     orders = list(itertools.permutations(ARMS))
     groups = [(case, orders[i]) for case, i in zip(cases, (0,5,1,3,2,4), strict=True)]
     memory = dict(fresh=[], examples=records, strategy=strategy(records))
-    plan = dict(seed=SEED, model=MODEL, request_timeout=300, calls_per_arm=4,
+    if edits == 3:
+        memory['strategy'] += ' For a third edit, consider both the same and other blocks.'
+    plan = dict(seed=seed, model=MODEL, request_timeout=300, calls_per_arm=4,
                 max_output_tokens=65536, cases_sha256=digest(json.dumps(cases,sort_keys=True).encode()),
                 memory_sha256=digest(json.dumps(memory,sort_keys=True).encode()),
                 groups=[dict(case=c['id'], order=list(order)) for c,order in groups])
@@ -108,10 +111,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=['plan','live','score'])
     parser.add_argument('directory', type=Path)
+    parser.add_argument('--edits', type=int, choices=(2, 3), default=2)
     parser.add_argument('--history', type=Path, help='Also verify archive against original run journals')
     args = parser.parse_args()
     root = args.directory.resolve()
-    groups, memory, plan = prepare(archive(args.history))
+    groups, memory, plan = prepare(archive(args.history), args.edits)
     if args.mode == 'score':
         require(json.loads((root / 'plan.json').read_text()) == plan and
                 json.loads((root / 'memory.json').read_text()) == memory, 'plan or memory changed')

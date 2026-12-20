@@ -16,6 +16,25 @@ class ComplexStudy(unittest.TestCase):
     def test_frozen_examples(self):
         self.assertEqual(archive(None), self.records)
 
+    def test_three_edits(self):
+        groups, memory, plan = prepare(self.records, 3)
+        self.assertEqual(plan['seed'], 412)
+        self.assertEqual(memory['examples'], self.memory['examples'])
+        self.assertIn('third edit', memory['strategy'])
+        self.assertEqual([(c['width'], order) for c, order in groups],
+                         [(c['width'], order) for c, order in self.groups])
+        for case, _ in groups:
+            self.assertEqual(case['split'], 'evaluation')
+            trial = Trial(case)
+            self.assertIn('at most 3 entries', trial.TASK['goal'])
+            changed = [i for i, (a, b) in enumerate(zip(case['base'], case['target'])) if a != b]
+            self.assertEqual(len(changed), 3)
+            self.assertTrue(trial.evaluate(case['target'])['passed'])
+            for i in changed:
+                partial = case['target'].copy()
+                partial[i] = case['base'][i]
+                self.assertFalse(trial.evaluate(partial)['passed'])
+
     def test_summary_counts_untested_runs(self):
         rows = [dict(arm='fresh', solved=True, tested=True, tokens=1300, calls=3),
                 dict(arm='fresh', solved=False, tested=False, tokens=None, calls=2)]
