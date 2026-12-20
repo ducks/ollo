@@ -1,7 +1,7 @@
 [package]
 name = "ollo"
 default-run = "ollo"
-version = "0.1.0"
+version = "2026.12.19"
 edition = "2021"
 license = "MIT"
 description = "A local durable autonomous agent runtime"

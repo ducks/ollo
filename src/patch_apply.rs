@@ -17,7 +17,7 @@ pub const TOOL: &str = "worker.patch_apply";
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Apply {
+pub(crate) struct Apply {
     checkout: PathBuf,
     device: u64,
     inode: u64,
@@ -88,7 +88,7 @@ impl Prepared {
 }
 
 impl Store {
-    fn apply_plan(
+    pub(crate) fn apply_plan(
         &mut self,
         agent: &str,
         worker: &str,

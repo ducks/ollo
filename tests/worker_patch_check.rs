@@ -1114,4 +1114,326 @@ mod apply {
             "new\n"
         );
     }
+    #[cfg(target_arch = "x86_64")]
+    mod verify {
+        use super::*;
+        use ollo::patch_verify::{Spec, TOOL as VERIFY};
+        use sha2::{Digest, Sha256};
+        use std::path::PathBuf;
+
+        fn project() -> (tempfile::TempDir, Store, String, String, Spec) {
+            let (root, mut store, agent, apply) = fixture();
+            approve(&mut store, &agent, &apply);
+            store.execute_worker_patch_apply(&agent, &apply).unwrap();
+            store.grant(&agent, VERIFY).unwrap();
+            let copy = root.path().join("copy");
+            fs::create_dir(copy.join("tests")).unwrap();
+            let mut files = std::collections::BTreeMap::new();
+            for (name, content) in [
+                (
+                    "Cargo.toml",
+                    "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+                ),
+                (
+                    "Cargo.lock",
+                    "version = 4\n\n[[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub const VALUE:&str=include_str!(\"file.rs\");\n",
+                ),
+                (
+                    "tests/check.rs",
+                    "#[test] fn changed(){assert_eq!(fixture::VALUE, \"new\\n\");}\n",
+                ),
+                ("src/file.rs", "new\n"),
+            ] {
+                if name != "src/file.rs" {
+                    fs::write(copy.join(name), content).unwrap();
+                }
+                files.insert(name.to_string(), format!("{:x}", Sha256::digest(content)));
+            }
+            let dir = root.path().canonicalize().unwrap();
+            for part in ["cache", "index", "src"] {
+                fs::create_dir(dir.join(part)).unwrap();
+            }
+            let spec = Spec {
+                test: "check".into(),
+                files,
+                toolchain: dir.clone(),
+                registry: dir.clone(),
+                cgroup_parent: dir,
+            };
+            (root, store, agent, apply, spec)
+        }
+
+        #[test]
+        fn binds_runtime_application_and_all_inputs() {
+            let (root, mut store, agent, apply, mut spec) = project();
+            fs::create_dir(root.path().join("other")).unwrap();
+            let other = store
+                .create_agent("other", &root.path().join("other"))
+                .unwrap();
+            let duplicate =
+                |s: &Spec| serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap();
+            assert!(store
+                .request_patch_verify(&other, &apply, duplicate(&spec))
+                .is_err());
+            let hash = spec
+                .files
+                .insert("src/file.rs".into(), "0".repeat(64))
+                .unwrap();
+            assert!(store
+                .request_patch_verify(&agent, &apply, duplicate(&spec))
+                .is_err());
+            spec.files.insert("src/file.rs".into(), hash);
+            spec.test = "--help".into();
+            assert!(store
+                .request_patch_verify(&agent, &apply, duplicate(&spec))
+                .is_err());
+            spec.test = "check".into();
+            let id = store.request_patch_verify(&agent, &apply, spec).unwrap();
+            assert!(store.execute_patch_verify(&agent, &id).is_err());
+            approve(&mut store, &agent, &id);
+            fs::write(root.path().join("copy/tests/check.rs"), "changed").unwrap();
+            let error = store.execute_patch_verify(&agent, &id).unwrap_err();
+            assert!(error.to_string().contains("build input changed"), "{error}");
+            assert!(store.execute_patch_verify(&agent, &id).is_err());
+            assert_eq!(store.inspect(&agent).unwrap().state, "ready");
+        }
+
+        #[test]
+        fn refuses_target_drift_and_missing_cgroup_without_host_fallback() {
+            for changed in [true, false] {
+                let (root, mut store, agent, apply, spec) = project();
+                let id = store.request_patch_verify(&agent, &apply, spec).unwrap();
+                approve(&mut store, &agent, &id);
+                if changed {
+                    fs::write(root.path().join("copy/src/file.rs"), "old\n").unwrap();
+                }
+                let error = store.execute_patch_verify(&agent, &id).unwrap_err();
+                assert!(
+                    error.to_string().contains(if changed {
+                        "build input changed"
+                    } else {
+                        "cgroup v2"
+                    }),
+                    "{error}"
+                );
+                assert_eq!(
+                    store.actions(&agent).unwrap().last().unwrap()["status"],
+                    "failed_known"
+                );
+                assert!(store
+                    .events(&agent)
+                    .unwrap()
+                    .iter()
+                    .all(|e| e["kind"] != "worker_patch_tested"));
+            }
+        }
+
+        mod promotion {
+            use super::*;
+            use ollo::patch_promote::TOOL as PROMOTE;
+            use std::{path::Path, process::Command};
+
+            fn git(dir: &Path, args: &[&str]) -> String {
+                let output = Command::new("git")
+                    .current_dir(dir)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).unwrap().trim_end().into()
+            }
+
+            // Build a deterministic journal fixture without launching an external worker.
+            fn verified() -> (tempfile::TempDir, Store, String, String, PathBuf, String) {
+                let (root, mut store, agent, apply, spec) = project();
+                let repo = root.path().join("repo");
+                fs::create_dir(&repo).unwrap();
+                for name in spec.files.keys() {
+                    let dest = repo.join(name);
+                    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                    fs::copy(root.path().join("copy").join(name), dest).unwrap();
+                }
+                fs::write(repo.join("src/file.rs"), "old\n").unwrap();
+                git(&repo, &["init", "-b", "main"]);
+                git(&repo, &["config", "user.name", "Fixture"]);
+                git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+                git(&repo, &["add", "."]);
+                git(&repo, &["commit", "-m", "base"]);
+                let base = git(&repo, &["rev-parse", "HEAD"]);
+                let worker = store.actions(&agent).unwrap()[0]["id"].clone();
+                let report = json!({"source":"runtime","profile":"cargo_integration.v1","status":"passed",
+                    "action_id":worker,"apply_action_id":apply,"tests_passed":1,"exit_code":0,
+                    "test":spec.test,"result_sha256":spec.files["src/file.rs"],
+                    "manifest_sha256":format!("{:x}",Sha256::digest(serde_json::to_vec(&spec.files).unwrap()))});
+                let verify = store.request_patch_verify(&agent, &apply, spec).unwrap();
+                approve(&mut store, &agent, &verify);
+                store.claim_action(&agent, &verify).unwrap();
+                let mut report = report;
+                report["verification_action_id"] = json!(verify);
+                store
+                    .finish_action(&agent, &verify, true, &report.to_string())
+                    .unwrap();
+                store.grant(&agent, PROMOTE).unwrap();
+                assert!(store
+                    .request_patch_promote(&agent, &verify, &repo, &base, "feature/test", "test")
+                    .is_err());
+                let conn = rusqlite::Connection::open(root.path().join("db")).unwrap();
+                conn.execute(
+                    "INSERT INTO events(agent_id,kind,data) VALUES(?1,'worker_patch_tested',?2)",
+                    rusqlite::params![agent, report.to_string()],
+                )
+                .unwrap();
+                (root, store, agent, verify, repo, base)
+            }
+
+            #[test]
+            fn promotes_only_approved_file_and_preserves_dirty_index() {
+                let (_root, mut store, agent, verify, repo, base) = verified();
+                fs::write(repo.join("src/lib.rs"), "staged").unwrap();
+                git(&repo, &["add", "src/lib.rs"]);
+                fs::write(repo.join("src/lib.rs"), "unstaged").unwrap();
+                let before = fs::read(repo.join(".git/index")).unwrap();
+                let id = store
+                    .request_patch_promote(
+                        &agent,
+                        &verify,
+                        &repo,
+                        &base,
+                        "feature/test",
+                        "Add test",
+                    )
+                    .unwrap();
+                assert!(store.execute_patch_promote(&agent, &id).is_err());
+                approve(&mut store, &agent, &id);
+                let result = store.execute_patch_promote(&agent, &id).unwrap();
+                assert_eq!(git(&repo, &["rev-parse", "feature/test"]), result["commit"]);
+                assert_eq!(git(&repo, &["rev-parse", "feature/test^"]), base);
+                assert_eq!(
+                    git(&repo, &["diff", "--name-only", "main", "feature/test"]),
+                    "src/file.rs"
+                );
+                assert_eq!(git(&repo, &["show", "feature/test:src/file.rs"]), "new");
+                assert_eq!(git(&repo, &["branch", "--show-current"]), "main");
+                assert_eq!(fs::read(repo.join(".git/index")).unwrap(), before);
+                assert_eq!(
+                    fs::read_to_string(repo.join("src/lib.rs")).unwrap(),
+                    "unstaged"
+                );
+                assert!(store.execute_patch_promote(&agent, &id).is_err());
+            }
+
+            #[test]
+            fn rejects_wrong_inputs_and_branch_collision() {
+                let (_root, mut store, agent, verify, repo, base) = verified();
+                for name in ["main", "feature/../bad", "feature/test.lock"] {
+                    assert!(store
+                        .request_patch_promote(&agent, &verify, &repo, &base, name, "test")
+                        .is_err());
+                }
+                fs::write(repo.join("src/lib.rs"), "drift").unwrap();
+                git(&repo, &["commit", "-am", "changed"]);
+                let changed = git(&repo, &["rev-parse", "HEAD"]);
+                let err = store
+                    .request_patch_promote(&agent, &verify, &repo, &changed, "feature/test", "test")
+                    .unwrap_err();
+                assert!(err.to_string().contains("input differs"), "{err}");
+                let id = store
+                    .request_patch_promote(&agent, &verify, &repo, &base, "feature/test", "test")
+                    .unwrap();
+                approve(&mut store, &agent, &id);
+                git(&repo, &["branch", "feature/test"]);
+                assert!(store.execute_patch_promote(&agent, &id).is_err());
+                assert_eq!(git(&repo, &["rev-parse", "feature/test"]), changed);
+                assert_eq!(
+                    store.actions(&agent).unwrap().last().unwrap()["status"],
+                    "failed_known"
+                );
+            }
+
+            #[test]
+            fn journal_failure_leaves_planned_commit_for_reconciliation() {
+                let (root, mut store, agent, verify, repo, base) = verified();
+                let id = store
+                    .request_patch_promote(&agent, &verify, &repo, &base, "feature/test", "test")
+                    .unwrap();
+                approve(&mut store, &agent, &id);
+                let db = root.path().join("db");
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                conn.execute_batch("CREATE TRIGGER fail_create BEFORE INSERT ON events WHEN NEW.kind='worker_branch_created' BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+                assert!(store.execute_patch_promote(&agent, &id).is_err());
+                drop(conn);
+                drop(store);
+                let mut store = Store::open(&db).unwrap();
+                assert_eq!(store.inspect(&agent).unwrap().state, "needs_reconciliation");
+                let events = store.events(&agent).unwrap();
+                let plan = events
+                    .iter()
+                    .find(|e| e["kind"] == "worker_branch_planned")
+                    .unwrap();
+                assert_eq!(
+                    plan["data"]["commit"],
+                    git(&repo, &["rev-parse", "feature/test"])
+                );
+                assert!(store.execute_patch_promote(&agent, &id).is_err());
+            }
+        }
+        #[test]
+        #[ignore = "requires delegated cgroup v2, Bubblewrap and Rust toolchain"]
+        fn isolated_applied_edit() {
+            let (root, mut store, agent, apply, mut spec) = project();
+            spec.cgroup_parent = PathBuf::from(std::env::var_os("OLLO_TEST_CGROUP").unwrap());
+            spec.toolchain = PathBuf::from(std::env::var_os("OLLO_TEST_TOOLCHAIN").unwrap());
+            let worker = store.actions(&agent).unwrap()[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut negative: Spec =
+                serde_json::from_value(serde_json::to_value(&spec).unwrap()).unwrap();
+            let id = store.request_patch_verify(&agent, &apply, spec).unwrap();
+            approve(&mut store, &agent, &id);
+            let report = store.execute_patch_verify(&agent, &id).unwrap();
+            assert_eq!(report["status"], "passed", "{report}");
+            assert_eq!(report["tests_passed"], 1);
+            assert_eq!(report["apply_action_id"], apply);
+            let review = store.worker_review(&agent, &worker).unwrap();
+            assert_eq!(review["worker_verified"], false);
+            assert!(review["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["kind"] == "worker_patch_tested" && r["data"] == report));
+
+            let bad = r#"#[test] fn changed(){assert_eq!(fixture::VALUE, "old\n");}"#;
+            fs::write(root.path().join("copy/tests/check.rs"), bad).unwrap();
+            negative.files.insert(
+                "tests/check.rs".into(),
+                format!("{:x}", Sha256::digest(bad)),
+            );
+            let retry = store
+                .request_patch_verify(&agent, &apply, negative)
+                .unwrap();
+            approve(&mut store, &agent, &retry);
+            let failed = store.execute_patch_verify(&agent, &retry).unwrap();
+            assert_eq!(failed["status"], "failed", "{failed}");
+            assert_eq!(failed["exit_code"], 101);
+            assert_ne!(failed["manifest_sha256"], report["manifest_sha256"]);
+            assert_eq!(failed["result_sha256"], report["result_sha256"]);
+            assert_eq!(
+                store.actions(&agent).unwrap().last().unwrap()["status"],
+                "failed_known"
+            );
+            assert_eq!(
+                store.worker_review(&agent, &worker).unwrap()["worker_verified"],
+                false
+            );
+        }
+    }
 }

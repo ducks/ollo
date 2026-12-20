@@ -172,8 +172,10 @@ pub fn start(
     let prompt = files.path().join("prompt");
     fs::write(&prompt, &spec.prompt)?;
     let config_path = files.path().join("config.toml");
-    let model = serde_json::to_string(&provider_config.model)?;
-    fs::write(&config_path,format!("default_model = \"worker\"\nmax_tokens = {}\n[providers.bridge]\ntype = \"openai\"\nbase_url = \"http://127.0.0.1:18080/v1\"\napi_key_env = \"CLAUX_BRIDGE_KEY\"\n[model_profiles.worker]\nprovider = \"bridge\"\nmodel = {model}\ncontext_window = 32000\n",provider_config.max_output_tokens))?;
+    fs::write(
+        &config_path,
+        claux_config(&provider_config.model, provider_config.max_output_tokens)?,
+    )?;
     let script = files.path().join("run.sh");
     fs::write(&script,b"#!/bin/sh\nset -eu\n/usr/bin/socat -d -d TCP-LISTEN:18080,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/ollo/provider.sock 2>/tmp/relay.log &\nrelay=$!\ntrap 'kill $relay 2>/dev/null || :; wait $relay 2>/dev/null || :' EXIT\nn=0\nuntil grep -q 'listening on' /tmp/relay.log; do\n  kill -0 $relay || exit 1\n  n=$((n+1)); [ $n -le 40 ] || exit 1\n  sleep 0.05\ndone\n/run/ollo/claux --config /run/ollo/config.toml --print \"$(cat /run/ollo/prompt)\" --native-fs-policy workspace_only --permission-mode bypass --permission-gate /run/ollo/gate --output-format json\n")?;
     let gate_script = files.path().join("gate.sh");
@@ -459,6 +461,41 @@ impl Drop for ManagedWorker {
         if !self.done {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+    }
+}
+
+// Claux reserves max_tokens before deciding whether to compact its input.
+// Keep room for its instructions, tool schemas and conversation even when
+// the coordinator uses a larger response budget.
+fn claux_config(model: &str, output_limit: u32) -> Result<String> {
+    let model = serde_json::to_string(model)?;
+    let max_tokens = output_limit.min(16_384);
+    Ok(format!(
+        r#"default_model = "worker"
+max_tokens = {max_tokens}
+[providers.bridge]
+type = "openai"
+base_url = "http://127.0.0.1:18080/v1"
+api_key_env = "CLAUX_BRIDGE_KEY"
+[model_profiles.worker]
+provider = "bridge"
+model = {model}
+context_window = 32000
+"#
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn worker_output_reservation_leaves_room_for_input() {
+        for (limit, expected) in [(512, 512), (16384, 16384), (32768, 16384), (65536, 16384)] {
+            let config = super::claux_config("fixture", limit).unwrap();
+            assert!(config
+                .lines()
+                .any(|line| line == format!("max_tokens = {expected}")));
+            assert!(config.contains("context_window = 32000"));
         }
     }
 }

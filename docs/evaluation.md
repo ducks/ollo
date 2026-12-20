@@ -135,3 +135,221 @@ approved hashes and check its directory for .ollo-edit-ACTION_ID. Resolve any
 staging file manually before using the owner command
 `reconcile AGENT APPLY --resolution applied|not_applied --evidence 'what was checked'`.
 Recovery never replays the edit.
+
+## Verify an applied edit in a fresh sandbox
+
+On Linux x86-64, an operator can run one Cargo integration test target after
+a successful runtime patch application. A reconciled action or an external
+report cannot substitute for the successful apply transaction. The verifier
+requires a new worker.patch_verify grant and an exact approval for each run.
+The worker has no access to this command.
+
+Use a trusted Rust toolchain, offline registry and a delegated cgroup v2
+parent with CPU, memory and PID controllers. Keep the delegated scope alive
+through execution. See docs/claux-integration.md for the systemd scope setup.
+Use the copy from the apply step. For example, the following builds a spec for
+Ollo's provider integration tests. Run it only on a private, reviewed tree.
+Review all selected files and hashes before approving. Include the applied
+target among the inputs and choose a test that exercises it.
+
+```sh
+export COPY OLLO_TEST_CGROUP
+export OLLO_TEST_TOOLCHAIN="$(dirname "$(dirname "$(rustup which rustc)")")"
+python3 - <<'PY' > verify.json
+import hashlib, json, os
+from pathlib import Path
+root = Path(os.environ["COPY"]).resolve(strict=True)
+paths = [root / "Cargo.toml", root / "Cargo.lock", root / "tests/provider.rs"]
+paths.extend((root / "src").rglob("*.rs"))
+registry = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry"
+print(json.dumps(dict(
+    test="provider", toolchain=os.environ["OLLO_TEST_TOOLCHAIN"],
+    registry=str(registry.resolve()), cgroup_parent=os.environ["OLLO_TEST_CGROUP"],
+    files={str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+           for p in paths})))
+PY
+ollo --db state.db grant "$AGENT" --tool worker.patch_verify
+ollo --db state.db worker-patch-verify-request "$AGENT" "$APPLY" --spec verify.json
+ollo --db state.db actions "$AGENT"
+# VERIFY is the new verification action. Inspect its full arguments and hash.
+ollo --db state.db approve "$AGENT" "$VERIFY" --action-hash "$HASH" --expires-at "$EXPIRY"
+ollo --db state.db worker-patch-verify-execute "$AGENT" "$VERIFY"
+ollo --db state.db observe worker-review "$AGENT" "$WORKER"
+```
+
+Approval authorizes reading the listed checkout files and executing code in
+the sandbox. Ollo validates the checkout identity, stages only the named
+files and checks SHA-256 over the actual staged inputs. The applied file's
+hash must match the recorded result. The profile accepts Cargo.toml, Cargo.lock
+and Rust files under src and tests. Limits are 256 files, 1 MiB per file,
+8 MiB total and 64 KiB for serialized action arguments. Symlinks, hard links
+and mount crossings beneath the checkout are rejected.
+
+The cargo_integration.v1 profile runs cargo test --offline --locked --test
+with the specified target and the standard pretty test harness. Bubblewrap
+mounts the snapshot read-only, with a fresh in-memory build directory,
+private namespaces, no host network and Ollo's seccomp filter. The run has
+a five-minute timeout, one CPU of quota, 4 GiB of memory, 128 tasks and
+1 MiB per output stream. There is no host execution fallback. The host /usr,
+toolchain and registry cache, index and src directories are trusted read-only
+inputs. Their paths are fixed for the run but their contents are not hashed.
+Keep them stable and free of sensitive data. A supervisor crash can leave
+a private temporary source copy on disk. Inspect uncertain actions and their
+cgroup cleanup before reconciliation. Never infer a pass from reconciliation.
+
+A pass requires exit zero and a nonempty successful test summary consistent
+with the reported passing tests. A failing test or inconclusive run exits
+nonzero. Completed reports in worker_patch_tested record the apply and
+verification IDs, input and output digests, test target and exit status.
+The journal omits raw output. Preflight and launch errors can leave only a
+failed action. Test output is controlled by the compiled code. A passing run
+does not establish coverage, correctness or authenticity of the test text.
+The original worker remains unverified. Review still requires a human.
+
+To exercise the positive and negative fixtures, set OLLO_TEST_TOOLCHAIN as
+above and run the following inside the delegated scope.
+
+```sh
+OLLO_TEST_CGROUP="$cg" cargo test --offline --test worker_patch_check isolated_applied_edit -- --ignored
+```
+
+## Scripted self-hosting demonstration
+
+Run tests/self_host_demo.py to exercise the full local path on Linux x86-64.
+Use a trusted Ollo revision, a compatible Claux debug binary, Bubblewrap,
+socat, a populated offline registry and the delegated systemd setup described
+in docs/claux-integration.md. Build Ollo first. The example assumes a sibling
+Claux checkout and creates a new private results directory.
+
+```sh
+cargo build --offline
+export OLLO_TEST_CLAUX="$HOME/dev/claux/target/debug/claux"
+export OLLO_TEST_TOOLCHAIN="$(dirname "$(dirname "$(rustup which rustc)")")"
+export OLLO_EVAL_ARTIFACT_DIR="$(mktemp -d)/results"
+systemd-run --user --scope -p Delegate=yes --working-directory="$PWD" --quiet /bin/sh -ec '
+  cg=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
+  mkdir "$cg/harness"
+  printf 0 > "$cg/harness/cgroup.procs"
+  printf "+cpu +memory +pids" > "$cg/cgroup.subtree_control"
+  OLLO_TEST_CGROUP="$cg" python3 tests/self_host_demo.py
+'
+printf '%s\n' "$OLLO_EVAL_ARTIFACT_DIR"
+```
+
+The fixture takes Cargo.toml, Cargo.lock, Rust sources and tests/provider.rs
+from one Git commit. It creates two temporary trees and a private database.
+A loopback provider scripts one supervisor delegation and two Claux turns.
+The real worker reads the existing provider tests and returns a predefined
+diff adding a regression test for missing choices. The fixture checks the
+exact candidate before authorizing the edit. It supplies separate exact
+approvals for the read, worker, application and verification. This automation
+is specific to the scripted fixture. Never substitute a live endpoint.
+
+The verifier builds the edited snapshot offline, runs the provider integration
+target and checks the passing test count against the original count plus one.
+The demo also checks both trees and the runtime evidence after reopening the
+database. It removes the database and disposable trees on exit. Set
+OLLO_EVAL_ARTIFACT_DIR to a new directory to retain candidate.patch,
+manifest.json, review.json and report.json on success. Review these together.
+The report counts model calls, with token usage unavailable for the scripted
+fixture. It does not assess model quality, accept the proposal or modify the
+developer checkout.
+
+## Interactive Claux and OpenRouter run
+
+Use `python3 tests/self_host_demo.py --live NEW_RUN_DIR` inside the same
+delegated scope as the scripted demo. Set OLLO_TEST_CGROUP to the delegated
+parent and keep OLLO_TEST_TOOLCHAIN and OLLO_TEST_CLAUX as above. Configure
+the provider explicitly. For example, with OPENROUTER_API_KEY already
+available to the process, use the following settings.
+
+```sh
+export OLLO_EVAL_ENDPOINT=https://openrouter.ai/api/v1/chat/completions
+export OLLO_EVAL_MODEL=particle-ai/particle-1
+export OLLO_EVAL_CREDENTIAL_ENV=OPENROUTER_API_KEY
+OLLO_TEST_CGROUP="$cg" python3 tests/self_host_demo.py --live "$PWD/target/interactive-run"
+```
+
+The CLI stores the credential variable name. Keep the key out of command
+arguments, reports and Git. Check the endpoint and model before approving
+the first read. A live run allows up to four potentially billable calls,
+one supervisor turn and up to three worker turns. The supervisor receives
+the objective and tool descriptions. The worker can send source text to
+the provider through its supervised bridge. Check that sharing is appropriate.
+
+For each decision, inspect the JSON and type the exact action hash. Any other
+line or end of input denies the action and stops the run. The four decisions
+cover the initial read, the delegated worker and its bounded read access, the
+proposed edit and sandboxed test execution. Inspect the untrusted diff before
+approving the edit and again before authorizing execution. The harness expects
+one appended provider test and the original tests to pass. A failed proposal
+does not trigger an automatic retry. Inspect the retained database with
+`ollo --db NEW_RUN_DIR/state.db actions AGENT` and `calls AGENT`.
+
+Choose a new private run directory each time. It retains the database,
+temporary source trees and available evidence even when a run stops. A
+successful run adds a results directory. The default invocation without
+--live still uses the scripted loopback provider and fixture approvals.
+
+### One repair after a rejected live diff
+
+If the first worker succeeded but the snapshot check rejected the diff,
+reuse the same live directory with `--repair BASE_COMMIT` and the original
+Git revision from the approval screen. Start a fresh delegated scope and
+use the same model, endpoint and credential variable. For example, inside
+that scope run the following command.
+
+```sh
+OLLO_TEST_CGROUP="$cg" python3 tests/self_host_demo.py \
+  --live "$PWD/target/interactive-run" --repair "$BASE_COMMIT"
+```
+
+This requires an unchanged pair of trees, a recorded failed check, no later
+actions and an unused call in the original budget. The new worker receives
+the previous diff, rejection reason and an exact append header. Its workspace
+read policy is disabled. It needs a separate approval and has one model call.
+The original proposal and failed check remain available in rejected.json.
+The normal edit and test approval steps still apply.
+
+## Promote a tested edit to a local review branch
+
+Use the retained live database, the verification action ID in report.json
+and the full base_revision from that report. Inspect the diff and decide
+whether the test is sufficient. The intended branch is a new local feature/
+branch with one commit on the chosen base. A merge or push is a separate
+operator decision. No model calls or additional tests are made here.
+
+```sh
+ollo --db "$DB" observe worker-review "$AGENT" "$WORKER"
+ollo --db "$DB" grant "$AGENT" --tool worker.patch_promote
+ollo --db "$DB" worker-patch-promote-request "$AGENT" "$VERIFY" \
+  --repo "$PWD" --base "$BASE" --branch "$BRANCH" --subject "$SUBJECT"
+ollo --db "$DB" actions "$AGENT"
+# Inspect the proposed repository, parent, ref, commit subject and evidence.
+ollo --db "$DB" approve "$AGENT" "$PROMOTE" --action-hash "$HASH" --expires-at "$EXPIRY"
+ollo --db "$DB" worker-patch-promote-execute "$AGENT" "$PROMOTE"
+git diff "$BASE" "$BRANCH"
+```
+
+Only the operator can dispatch this command. Use a trusted, quiescent Linux
+x86-64 repository with a real .git directory and a configured Git identity.
+The request checks the journal for a passing runtime test, reconstructs the
+edit from the worker proposal and original Git blob, and checks every file
+in the test manifest against the proposed snapshot. Other repository files
+are inherited unchanged from the selected commit. Only the manifest inputs
+were exercised in the sandbox. Promotion supports ordinary non-executable
+files. The disposable checkout is never copied into the repository.
+
+Execution repeats the checks after claiming exact approval. It uses
+/usr/bin/git with a temporary index, disabled hooks and an unsigned commit.
+The commit records the verification ID and result digest. Git creates the
+ref only if absent. The active worktree, its index and existing refs are
+left alone. Use this path only where local unsigned review branches without
+hooks are permitted.
+
+If the process stops after writing objects, unreachable Git objects may
+remain. For an uncertain action, inspect worker_branch_planned in the agent
+logs and compare its commit with the actual ref, parent and diff. Resolve
+the outcome with the owner reconcile command after inspection. Never
+assume an interrupted promotion needs a retry. A successful operation adds
+worker_branch_created to the worker review history.

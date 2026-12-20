@@ -47,6 +47,13 @@ enum Command {
     Advance {
         agent: String,
     },
+    /// Continue one operator-configured development task until approval or a safe stop.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Coordinate {
+        agent: String,
+        #[arg(long)]
+        spec: PathBuf,
+    },
     /// Run bounded agent turns and approved actions until a stopping condition.
     Supervise {
         agent: String,
@@ -97,6 +104,40 @@ enum Command {
         action: String,
         #[arg(long)]
         report: PathBuf,
+    },
+    /// Propose creating a local feature branch from a passed runtime verification.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    WorkerPatchPromoteRequest {
+        agent: String,
+        action: String,
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        base: String,
+        #[arg(long)]
+        branch: String,
+        #[arg(long)]
+        subject: String,
+    },
+    /// Create an approved review branch without checking it out.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    WorkerPatchPromoteExecute {
+        agent: String,
+        action: String,
+    },
+    /// Request an isolated Cargo test of an applied patch.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    WorkerPatchVerifyRequest {
+        agent: String,
+        action: String,
+        #[arg(long)]
+        spec: PathBuf,
+    },
+    /// Run the approved verification snapshot.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    WorkerPatchVerifyExecute {
+        agent: String,
+        action: String,
     },
     /// Propose an edit in a separate operator-provided disposable checkout.
     #[cfg(target_os = "linux")]
@@ -538,6 +579,17 @@ async fn main() -> Result<()> {
         } => json!({"id":store.create_agent(&objective,&workspace)?}),
         Command::List => serde_json::to_value(store.list()?)?,
         Command::Advance { agent } => ollo::agent::advance(&mut store, &agent).await?,
+        #[cfg(all(target_os="linux",target_arch="x86_64"))]
+        Command::Coordinate {agent,spec}=>{
+            use std::io::Read;
+            let file=std::fs::File::open(spec)?;
+            anyhow::ensure!(file.metadata()?.is_file(),"expected regular coordination spec");
+            let mut data=Vec::new();
+            file.take(131073).read_to_end(&mut data)?;
+            anyhow::ensure!(data.len()<=131072,"coordination spec too large");
+            let spec=serde_json::from_slice(&data)?;
+            ollo::coordination::run(&mut store,&agent,&spec,&mut ollo::supervisor::LiveModel).await?
+        }
         Command::Supervise {
             agent,
             max_steps,
@@ -611,7 +663,29 @@ async fn main() -> Result<()> {
             let recorded = store.record_worker_evidence(&agent, &action, &bytes)?;
             json!({"recorded":recorded,"source":"operator_submitted","action_id":action})
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os="linux",target_arch="x86_64"))]
+        Command::WorkerPatchPromoteRequest {agent,action,repo,base,branch,subject}=>{
+            json!({"action_id":store.request_patch_promote(&agent,&action,&repo,&base,&branch,&subject)?})
+        }
+        #[cfg(all(target_os="linux",target_arch="x86_64"))]
+        Command::WorkerPatchPromoteExecute {agent,action}=>store.execute_patch_promote(&agent,&action)?,
+        #[cfg(all(target_os="linux",target_arch="x86_64"))]
+        Command::WorkerPatchVerifyRequest {agent,action,spec}=>{
+            use std::io::Read;
+            let file=std::fs::File::open(spec)?;
+            anyhow::ensure!(file.metadata()?.is_file(),"expected a regular verification spec");
+            let mut bytes=Vec::new();
+            file.take(65537).read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len()<=65536,"verification spec too large");
+            json!({"action_id":store.request_patch_verify(&agent,&action,serde_json::from_slice(&bytes)?)?})
+        }
+        #[cfg(all(target_os="linux",target_arch="x86_64"))]
+        Command::WorkerPatchVerifyExecute {agent,action}=>{
+            let report=store.execute_patch_verify(&agent,&action)?;
+            patch_check_failed=report["status"]!="passed";
+            report
+        }
+        #[cfg(target_os="linux")]
         Command::WorkerPatchApplyRequest { agent, action, target, base_action_id, checkout } => {
             json!({"action_id":store.request_worker_patch_apply(&agent,&action,&target,&base_action_id,&checkout)?})
         }
